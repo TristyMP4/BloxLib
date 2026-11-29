@@ -21,6 +21,7 @@ local TweenService     = game:GetService("TweenService")
 local HttpService      = game:GetService("HttpService")
 local GuiService       = game:GetService("GuiService")
 local Lighting         = game:GetService("Lighting")
+local Stats            = game:GetService("Stats")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -81,6 +82,12 @@ export type SettingsPageConfig = {
 	Columns: number?,
 	Order: number?,
 	SettingsPosition: string?,
+}
+
+export type WatermarkConfig = {
+	Text: string?,
+	ShowFPS: boolean?,
+	ShowPing: boolean?,
 }
 
 export type ToggleConfig = {
@@ -4130,7 +4137,50 @@ end
 -- Watermark / KeybindList / Notifications
 --==============================================================================
 
-function Library:Watermark(text: string)
+local WM_GOOD = Color3.fromRGB(120, 230, 150)
+local WM_WARN = Color3.fromRGB(245, 205, 110)
+local WM_BAD  = Color3.fromRGB(245, 110, 110)
+
+local function fpsColor(fps: number): Color3
+	if fps >= 55 then return WM_GOOD end
+	if fps >= 30 then return WM_WARN end
+	return WM_BAD
+end
+
+local function pingColor(ping: number): Color3
+	if ping <= 80 then return WM_GOOD end
+	if ping <= 150 then return WM_WARN end
+	return WM_BAD
+end
+
+local function readPing(): number
+	local ok, val = pcall(function()
+		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	if ok and type(val) == "number" and val == val then
+		return math.max(0, math.floor(val + 0.5))
+	end
+	local ok2, val2 = pcall(function()
+		return LocalPlayer:GetNetworkPing() * 1000
+	end)
+	if ok2 and type(val2) == "number" and val2 == val2 then
+		return math.max(0, math.floor(val2 + 0.5))
+	end
+	return 0
+end
+
+function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkConfig?)
+	local mainText: string
+	if type(text) == "table" then
+		opts = text
+		mainText = tostring(opts.Text or "BloxUI")
+	else
+		opts = opts or {}
+		mainText = tostring(text or "BloxUI")
+	end
+	local showFPS = opts.ShowFPS ~= false
+	local showPing = opts.ShowPing ~= false
+
 	local maid = LibMaid
 	local frame = Create("Frame", { Parent = Holder, AnchorPoint = Vector2.new(0.5, 0),
 		Position = UDim2.new(0.5, 0, 0, claimTopSlot(30)), AutomaticSize = Enum.AutomaticSize.XY, BorderSizePixel = 2,
@@ -4148,12 +4198,80 @@ function Library:Watermark(text: string)
 	local bar = Create("Frame", { Parent = frame, Size = UDim2.fromOffset(3, 14), BorderSizePixel = 0,
 		LayoutOrder = 0, BackgroundColor3 = Color3.fromRGB(202, 243, 255), ThemeTag = { BackgroundColor3 = "Accent" } })
 	Create("UICorner", { Parent = bar, CornerRadius = UDim.new(0, 2) })
-	local label = MakeText(frame, text, { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = 1,
+	local label = MakeText(frame, mainText, { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = 1,
 		TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left })
-	return {
-		SetText = function(_, t) label.Text = t end,
-		SetVisibility = function(_, b) frame.Visible = b end,
+
+	local function makeSeparator(order: number, visible: boolean)
+		return Create("Frame", { Parent = frame, Size = UDim2.fromOffset(1, 12), BorderSizePixel = 0,
+			LayoutOrder = order, Visible = visible, BackgroundColor3 = Color3.fromRGB(44, 44, 56),
+			ThemeTag = { BackgroundColor3 = "Outline" } })
+	end
+
+	local fpsSep = makeSeparator(2, showFPS)
+	local fpsLabel = MakeText(frame, "60 FPS", { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = 3,
+		Visible = showFPS, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = WM_GOOD, ThemeTag = {} })
+
+	local pingSep = makeSeparator(4, showPing)
+	local pingLabel = MakeText(frame, "0 ms", { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = 5,
+		Visible = showPing, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = WM_GOOD, ThemeTag = {} })
+
+	local function updatePing()
+		local ping = readPing()
+		pingLabel.Text = string.format("%d ms", ping)
+		pingLabel.TextColor3 = pingColor(ping)
+	end
+
+	if showPing then updatePing() end
+
+	local frames, elapsed = 0, 0
+	local conn
+	conn = RunService.RenderStepped:Connect(function(dt)
+		if not frame.Parent then
+			conn:Disconnect()
+			return
+		end
+		if not frame.Visible or (not showFPS and not showPing) then
+			frames, elapsed = 0, 0
+			return
+		end
+		frames += 1
+		elapsed += dt
+		if elapsed < 0.5 then return end
+		keepCapability()
+		if showFPS then
+			local fps = math.floor(frames / elapsed + 0.5)
+			fpsLabel.Text = string.format("%d FPS", fps)
+			fpsLabel.TextColor3 = fpsColor(fps)
+		end
+		if showPing then
+			updatePing()
+		end
+		frames, elapsed = 0, 0
+	end)
+	maid:GiveTask(conn)
+
+	local watermark = {
+		ShowFPS = showFPS,
+		ShowPing = showPing,
 	}
+	function watermark:SetText(t) label.Text = tostring(t) end
+	function watermark:SetVisibility(b) frame.Visible = b and true or false end
+	function watermark:SetShowFPS(b)
+		showFPS = b and true or false
+		self.ShowFPS = showFPS
+		fpsSep.Visible = showFPS
+		fpsLabel.Visible = showFPS
+	end
+	function watermark:SetShowPing(b)
+		showPing = b and true or false
+		self.ShowPing = showPing
+		pingSep.Visible = showPing
+		pingLabel.Visible = showPing
+		if showPing then updatePing() end
+	end
+	return watermark
 end
 
 --- Floating keybind list. opts: { Title = "Keybinds", ShowTitle = true, RichText = false }.
@@ -5376,6 +5494,14 @@ function Library:CreateSettingsPage(window, watermark, keybindList, options: Set
 	if watermark then
 		settingsSection:Toggle({ Name = "Watermark", Flag = "ShowWatermark", Default = true,
 			Callback = function(v) watermark:SetVisibility(v) end })
+		if watermark.SetShowFPS then
+			settingsSection:Toggle({ Name = "Watermark FPS", Flag = "WatermarkFPS", Default = watermark.ShowFPS ~= false,
+				Callback = function(v) watermark:SetShowFPS(v) end })
+		end
+		if watermark.SetShowPing then
+			settingsSection:Toggle({ Name = "Watermark Ping", Flag = "WatermarkPing", Default = watermark.ShowPing ~= false,
+				Callback = function(v) watermark:SetShowPing(v) end })
+		end
 	end
 	if keybindList then
 		settingsSection:Toggle({ Name = "Keybind list", Flag = "ShowKeybinds", Default = true,
