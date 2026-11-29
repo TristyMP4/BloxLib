@@ -86,6 +86,12 @@ export type SettingsPageConfig = {
 
 export type WatermarkConfig = {
 	Text: string?,
+	PrimaryText: string?,
+	GameName: string?,
+	SubText: string?,
+	ShowPrimaryText: boolean?,
+	ShowGameName: boolean?,
+	ShowSubText: boolean?,
 	ShowFPS: boolean?,
 	ShowPing: boolean?,
 }
@@ -4171,16 +4177,36 @@ local function readPing(): number
 end
 
 function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkConfig?)
-	local mainText: string
 	if type(text) == "table" then
 		opts = text
-		mainText = tostring(opts.Text or "BloxUI")
-	else
-		opts = opts or {}
-		mainText = tostring(text or "BloxUI")
+		text = nil
 	end
-	local showFPS = opts.ShowFPS ~= false
-	local showPing = opts.ShowPing ~= false
+	opts = opts or {}
+
+	local defaultGameName = "Unknown Game"
+	local gameNameOk, gameNameResult = pcall(function()
+		local marketplace = game:GetService("MarketplaceService")
+		local productInfo = marketplace:GetProductInfo(game.PlaceId)
+		return productInfo and productInfo.Name
+	end)
+	if gameNameOk and type(gameNameResult) == "string" and gameNameResult ~= "" then
+		defaultGameName = gameNameResult
+	elseif type(game.Name) == "string" and game.Name ~= "" then
+		defaultGameName = game.Name
+	end
+
+	local configuredGameName = opts.GameName
+	local resolvedGameName = configuredGameName ~= nil and tostring(configuredGameName) or defaultGameName
+	local config = {
+		PrimaryText = tostring(opts.PrimaryText or opts.Text or text or "BloxUI"),
+		GameName = resolvedGameName,
+		SubText = tostring(opts.SubText or ""),
+		ShowPrimaryText = opts.ShowPrimaryText ~= false,
+		ShowGameName = opts.ShowGameName ~= false and resolvedGameName ~= "",
+		ShowSubText = opts.ShowSubText ~= false and tostring(opts.SubText or "") ~= "",
+		ShowFPS = opts.ShowFPS ~= false,
+		ShowPing = opts.ShowPing ~= false,
+	}
 
 	local maid = LibMaid
 	local frame = Create("Frame", { Parent = Holder, AnchorPoint = Vector2.new(0.5, 0),
@@ -4195,36 +4221,65 @@ function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkCon
 	Create("UIListLayout", { Parent = frame, FillDirection = Enum.FillDirection.Horizontal,
 		VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 9),
 		SortOrder = Enum.SortOrder.LayoutOrder })
-	-- accent tick before the text
+
 	local bar = Create("Frame", { Parent = frame, Size = UDim2.fromOffset(3, 14), BorderSizePixel = 0,
 		LayoutOrder = 0, BackgroundColor3 = Color3.fromRGB(202, 243, 255), ThemeTag = { BackgroundColor3 = "Accent" } })
 	Create("UICorner", { Parent = bar, CornerRadius = UDim.new(0, 2) })
-	local label = MakeText(frame, mainText, { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = 1,
-		TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left })
 
-	local function makeSeparator(order: number, visible: boolean)
+	local function makeSeparator(order: number)
 		return Create("Frame", { Parent = frame, Size = UDim2.fromOffset(1, 12), BorderSizePixel = 0,
-			LayoutOrder = order, Visible = visible, BackgroundColor3 = Color3.fromRGB(44, 44, 56),
+			LayoutOrder = order, Visible = false, BackgroundColor3 = Color3.fromRGB(44, 44, 56),
 			ThemeTag = { BackgroundColor3 = "Outline" } })
 	end
+	local function makeLabel(value: string, order: number, visible: boolean, color: Color3?)
+		return MakeText(frame, value, { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = order,
+			Visible = visible, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+			TextColor3 = color, ThemeTag = {} })
+	end
 
-	local fpsSep = makeSeparator(2, showFPS)
-	local fpsLabel = MakeText(frame, "60 FPS", { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = 3,
-		Visible = showFPS, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = WM_GOOD, ThemeTag = {} })
+	local primaryLabel = makeLabel(config.PrimaryText, 1, config.ShowPrimaryText)
+	local sepGame = makeSeparator(2)
+	local gameLabel = makeLabel(config.GameName, 3, config.ShowGameName)
+	local sepSub = makeSeparator(4)
+	local subLabel = makeLabel(config.SubText, 5, config.ShowSubText)
+	local sepFPS = makeSeparator(6)
+	local fpsLabel = makeLabel("60 FPS", 7, config.ShowFPS, WM_GOOD)
+	local sepPing = makeSeparator(8)
+	local pingLabel = makeLabel("0 ms", 9, config.ShowPing, WM_GOOD)
 
-	local pingSep = makeSeparator(4, showPing)
-	local pingLabel = MakeText(frame, "0 ms", { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = 5,
-		Visible = showPing, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = WM_GOOD, ThemeTag = {} })
-
+	local function refreshSeparators()
+		local visible = {}
+		if config.ShowPrimaryText then visible[#visible + 1] = "primary" end
+		if config.ShowGameName then visible[#visible + 1] = "game" end
+		if config.ShowSubText then visible[#visible + 1] = "sub" end
+		if config.ShowFPS then visible[#visible + 1] = "fps" end
+		if config.ShowPing then visible[#visible + 1] = "ping" end
+		local separators = {game = sepGame, sub = sepSub, fps = sepFPS, ping = sepPing}
+		local previous
+		for _, key in ipairs(visible) do
+			if previous and separators[key] then separators[key].Visible = true end
+			previous = key
+		end
+		-- A separator belongs to the item on its right.
+		sepGame.Visible = config.ShowGameName and (config.ShowPrimaryText)
+		sepSub.Visible = config.ShowSubText and (config.ShowPrimaryText or config.ShowGameName)
+		sepFPS.Visible = config.ShowFPS and (config.ShowPrimaryText or config.ShowGameName or config.ShowSubText)
+		sepPing.Visible = config.ShowPing and (config.ShowPrimaryText or config.ShowGameName or config.ShowSubText or config.ShowFPS)
+	end
+	local function syncVisibility()
+		primaryLabel.Visible = config.ShowPrimaryText
+		gameLabel.Visible = config.ShowGameName
+		subLabel.Visible = config.ShowSubText
+		fpsLabel.Visible = config.ShowFPS
+		pingLabel.Visible = config.ShowPing
+		refreshSeparators()
+	end
 	local function updatePing()
 		local ping = readPing()
 		pingLabel.Text = string.format("%d ms", ping)
 		pingLabel.TextColor3 = pingColor(ping)
 	end
-
-	if showPing then updatePing() end
+	if config.ShowPing then updatePing() end
 
 	local frames, elapsed = 0, 0
 	local conn
@@ -4233,7 +4288,7 @@ function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkCon
 			conn:Disconnect()
 			return
 		end
-		if not frame.Visible or (not showFPS and not showPing) then
+		if not frame.Visible or (not config.ShowFPS and not config.ShowPing) then
 			frames, elapsed = 0, 0
 			return
 		end
@@ -4241,38 +4296,107 @@ function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkCon
 		elapsed += dt
 		if elapsed < 0.5 then return end
 		keepCapability()
-		if showFPS then
+		if config.ShowFPS then
 			local fps = math.floor(frames / elapsed + 0.5)
 			fpsLabel.Text = string.format("%d FPS", fps)
 			fpsLabel.TextColor3 = fpsColor(fps)
 		end
-		if showPing then
-			updatePing()
-		end
+		if config.ShowPing then updatePing() end
 		frames, elapsed = 0, 0
 	end)
 	maid:GiveTask(conn)
 
 	local watermark = {
-		ShowFPS = showFPS,
-		ShowPing = showPing,
+		Frame = frame,
+		PrimaryText = config.PrimaryText,
+		GameName = config.GameName,
+		SubText = config.SubText,
+		ShowPrimaryText = config.ShowPrimaryText,
+		ShowGameName = config.ShowGameName,
+		ShowSubText = config.ShowSubText,
+		ShowFPS = config.ShowFPS,
+		ShowPing = config.ShowPing,
 	}
-	function watermark:SetText(t) label.Text = tostring(t) end
-	function watermark:SetVisibility(b) frame.Visible = b and true or false end
-	function watermark:SetShowFPS(b)
-		showFPS = b and true or false
-		self.ShowFPS = showFPS
-		fpsSep.Visible = showFPS
-		fpsLabel.Visible = showFPS
+	function watermark:SetText(value)
+		config.PrimaryText = tostring(value or "")
+		self.PrimaryText = config.PrimaryText
+		primaryLabel.Text = config.PrimaryText
 	end
-	function watermark:SetShowPing(b)
-		showPing = b and true or false
-		self.ShowPing = showPing
-		pingSep.Visible = showPing
-		pingLabel.Visible = showPing
-		if showPing then updatePing() end
+	function watermark:SetPrimaryText(value) self:SetText(value) end
+	function watermark:SetGameName(value)
+		config.GameName = tostring(value or "")
+		self.GameName = config.GameName
+		gameLabel.Text = config.GameName
+		config.ShowGameName = config.GameName ~= ""
+		self.ShowGameName = config.ShowGameName
+		syncVisibility()
 	end
+	function watermark:SetSubText(value)
+		config.SubText = tostring(value or "")
+		self.SubText = config.SubText
+		subLabel.Text = config.SubText
+		config.ShowSubText = config.SubText ~= ""
+		self.ShowSubText = config.ShowSubText
+		syncVisibility()
+	end
+	function watermark:SetVisibility(value) frame.Visible = value == true end
+	function watermark:SetShowPrimaryText(value)
+		config.ShowPrimaryText = value == true
+		self.ShowPrimaryText = config.ShowPrimaryText
+		syncVisibility()
+	end
+	function watermark:SetShowGameName(value)
+		config.ShowGameName = value == true
+		self.ShowGameName = config.ShowGameName
+		syncVisibility()
+	end
+	function watermark:SetShowSubText(value)
+		config.ShowSubText = value == true
+		self.ShowSubText = config.ShowSubText
+		syncVisibility()
+	end
+	function watermark:SetShowFPS(value)
+		config.ShowFPS = value == true
+		self.ShowFPS = config.ShowFPS
+		syncVisibility()
+	end
+	function watermark:SetShowPing(value)
+		config.ShowPing = value == true
+		self.ShowPing = config.ShowPing
+		if config.ShowPing then updatePing() end
+		syncVisibility()
+	end
+	function watermark:Update(values)
+		if type(values) ~= "table" then return self end
+		if values.PrimaryText ~= nil or values.Text ~= nil then self:SetText(values.PrimaryText or values.Text) end
+		if values.GameName ~= nil then
+			config.GameName = tostring(values.GameName or "")
+			self.GameName = config.GameName
+			gameLabel.Text = config.GameName
+			if values.ShowGameName == nil then config.ShowGameName = config.GameName ~= "" end
+		end
+		if values.SubText ~= nil then
+			config.SubText = tostring(values.SubText or "")
+			self.SubText = config.SubText
+			subLabel.Text = config.SubText
+			if values.ShowSubText == nil then config.ShowSubText = config.SubText ~= "" end
+		end
+		for _, key in ipairs({"ShowPrimaryText", "ShowGameName", "ShowSubText", "ShowFPS", "ShowPing"}) do
+			if values[key] ~= nil then
+				config[key] = values[key] == true
+				self[key] = config[key]
+			end
+		end
+		syncVisibility()
+		return self
+	end
+	syncVisibility()
+	Library.WatermarkObject = watermark
 	return watermark
+end
+
+function Library:GetWatermark()
+	return self.WatermarkObject
 end
 
 --- Floating keybind list. opts: { Title = "Keybinds", ShowTitle = true, RichText = false }.
@@ -5594,6 +5718,7 @@ function Library:Unload()
 	if self._unloaded then return end
 	self._unloaded = true
 	LibMaid:Clean()
+	self.WatermarkObject = nil
 	local env = getgenv and getgenv()
 	local current = (env and env.BloxUI) or shared.BloxUI
 	if current == nil or current == self then UserInputService.MouseIconEnabled = true end
