@@ -4241,12 +4241,12 @@ function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkCon
 	local primaryLabel = makeLabel(config.PrimaryText, 1, config.ShowPrimaryText)
 	local sepGame = makeSeparator(2)
 	local gameLabel = makeLabel(config.GameName, 3, config.ShowGameName)
-	local sepSub = makeSeparator(4)
-	local subLabel = makeLabel(config.SubText, 5, config.ShowSubText)
-	local sepFPS = makeSeparator(6)
-	local fpsLabel = makeLabel("60 FPS", 7, config.ShowFPS, WM_GOOD)
-	local sepPing = makeSeparator(8)
-	local pingLabel = makeLabel("0 ms", 9, config.ShowPing, WM_GOOD)
+	local sepFPS = makeSeparator(4)
+	local fpsLabel = makeLabel("60 FPS", 5, config.ShowFPS, WM_GOOD)
+	local sepPing = makeSeparator(6)
+	local pingLabel = makeLabel("0 ms", 7, config.ShowPing, WM_GOOD)
+	local sepSub = makeSeparator(8)
+	local subLabel = makeLabel(config.SubText, 9, config.ShowSubText)
 
 	local function refreshSeparators()
 		-- A divider is shown immediately before each visible item except the first.
@@ -4256,9 +4256,9 @@ function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkCon
 			if itemVisible then hasPrevious = true end
 		end
 		setDivider(sepGame, config.ShowGameName)
-		setDivider(sepSub, config.ShowSubText)
 		setDivider(sepFPS, config.ShowFPS)
 		setDivider(sepPing, config.ShowPing)
+		setDivider(sepSub, config.ShowSubText)
 	end
 	local function syncVisibility()
 		primaryLabel.Visible = config.ShowPrimaryText
@@ -5620,6 +5620,10 @@ function Library:CreateSettingsPage(window, watermark, keybindList, options: Set
 		if watermark.SetShowPing then
 			settingsSection:Toggle({ Name = "Watermark Ping", Flag = "WatermarkPing", Default = watermark.ShowPing ~= false,
 				Callback = function(v) watermark:SetShowPing(v) end })
+		end
+		if watermark.SetShowSubText then
+			settingsSection:Toggle({ Name = "Watermark Subtext", Flag = "WatermarkSubtext", Default = watermark.ShowSubText ~= false,
+				Callback = function(v) watermark:SetShowSubText(v) end })
 		end
 	end
 	if keybindList then
