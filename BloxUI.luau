@@ -152,6 +152,7 @@ local Config = {
 	GlassBlur     = 18,    -- BlurEffect size while glass mode + menu are active
 	GlassTransparency = 0.18, -- minimum surface translucency in glass mode
 	StreamProof   = false, -- best-effort: hide the UI from screen capture (executor-dependent)
+	CheckExecutor = true,  -- run initial executor compatibility check on load
 }
 
 -- Universe IDs keep an experience's places together. Unpublished places fall
@@ -5601,6 +5602,671 @@ function Library:Unload()
 end
 
 --==============================================================================
+-- Executor compatibility checker (functional probes + feature-tagged checks)
+--==============================================================================
+
+local LibraryExecutorFunctions = {
+	"gethui",
+	"cloneref",
+	"isfile",
+	"isfolder",
+	"makefolder",
+	"writefile",
+	"readfile",
+	"listfiles",
+	"delfile",
+}
+
+local function ResolveRawGlobal(path: string): any
+	local roots = {}
+	if type(getgenv) == "function" then
+		local ok, genv = pcall(getgenv)
+		if ok and type(genv) == "table" then
+			table.insert(roots, genv)
+		end
+	end
+	table.insert(roots, getfenv())
+	table.insert(roots, _G)
+
+	for _, root in ipairs(roots) do
+		local cur: any = root
+		local found = true
+		for segment in path:gmatch("[^%.]+") do
+			if type(cur) == "table" and cur[segment] ~= nil then
+				cur = cur[segment]
+			else
+				found = false
+				break
+			end
+		end
+		if found and cur ~= nil then
+			return cur
+		end
+	end
+	return nil
+end
+
+local ProbeCache: { [string]: boolean } = {}
+local PROBE_DIR  = "__bloxui_exec_probe"
+local PROBE_FILE = "__bloxui_exec_probe/probe.tmp"
+
+local function CleanupProbeArtifacts()
+	local delfileFn = ResolveRawGlobal("delfile")
+	local isfileFn = ResolveRawGlobal("isfile")
+	if type(delfileFn) == "function" and type(isfileFn) == "function" then
+		pcall(function()
+			if isfileFn(PROBE_FILE) then
+				delfileFn(PROBE_FILE)
+			end
+		end)
+	end
+	local delfolderFn = ResolveRawGlobal("delfolder")
+	local isfolderFn = ResolveRawGlobal("isfolder")
+	if type(delfolderFn) == "function" and type(isfolderFn) == "function" then
+		pcall(function()
+			if isfolderFn(PROBE_DIR) then
+				delfolderFn(PROBE_DIR)
+			end
+		end)
+	end
+end
+
+local function EnsureProbeFolder(): boolean
+	local isfolderFn = ResolveRawGlobal("isfolder")
+	local makefolderFn = ResolveRawGlobal("makefolder")
+	if type(isfolderFn) ~= "function" or type(makefolderFn) ~= "function" then
+		return false
+	end
+	if not isfolderFn(PROBE_DIR) then
+		makefolderFn(PROBE_DIR)
+	end
+	return isfolderFn(PROBE_DIR) == true
+end
+
+local FunctionalProbes: { [string]: (fn: any) -> () } = {
+	gethui = function(fn)
+		local res = fn()
+		assert(typeof(res) == "Instance", "gethui did not return an Instance")
+	end,
+	cloneref = function(fn)
+		local res = fn(game)
+		assert(typeof(res) == "Instance" and res.ClassName == "DataModel", "cloneref failed")
+	end,
+	compareinstances = function(fn)
+		local cref = ResolveRawGlobal("cloneref")
+		local target = type(cref) == "function" and cref(game) or game
+		assert(fn(game, target) == true, "compareinstances failed")
+	end,
+	isfolder = function(fn)
+		local res = fn("__bloxui_nonexistent_dir_99999")
+		assert(type(res) == "boolean", "isfolder did not return a boolean")
+	end,
+	makefolder = function(fn)
+		local isfolderFn = ResolveRawGlobal("isfolder")
+		assert(type(isfolderFn) == "function", "isfolder required to verify makefolder")
+		if not isfolderFn(PROBE_DIR) then
+			fn(PROBE_DIR)
+		end
+		assert(isfolderFn(PROBE_DIR) == true, "makefolder did not create directory")
+		CleanupProbeArtifacts()
+	end,
+	delfolder = function(fn)
+		local isfolderFn = ResolveRawGlobal("isfolder")
+		local makefolderFn = ResolveRawGlobal("makefolder")
+		assert(type(isfolderFn) == "function" and type(makefolderFn) == "function", "isfolder/makefolder required")
+		local tempDir = PROBE_DIR .. "_del"
+		if not isfolderFn(tempDir) then
+			makefolderFn(tempDir)
+		end
+		assert(isfolderFn(tempDir) == true, "failed to stage folder for delfolder")
+		fn(tempDir)
+		assert(isfolderFn(tempDir) == false, "delfolder did not remove folder")
+	end,
+	isfile = function(fn)
+		local res = fn("__bloxui_nonexistent_file_99999.tmp")
+		assert(type(res) == "boolean", "isfile did not return a boolean")
+	end,
+	writefile = function(fn)
+		assert(EnsureProbeFolder(), "probe folder unavailable")
+		local isfileFn = ResolveRawGlobal("isfile")
+		local readfileFn = ResolveRawGlobal("readfile")
+		fn(PROBE_FILE, "bloxui_probe_ok")
+		if type(isfileFn) == "function" then
+			assert(isfileFn(PROBE_FILE) == true, "writefile did not create file")
+		end
+		if type(readfileFn) == "function" then
+			assert(readfileFn(PROBE_FILE) == "bloxui_probe_ok", "writefile content mismatch")
+		end
+		CleanupProbeArtifacts()
+	end,
+	readfile = function(fn)
+		assert(EnsureProbeFolder(), "probe folder unavailable")
+		local writefileFn = ResolveRawGlobal("writefile")
+		assert(type(writefileFn) == "function", "writefile required to verify readfile")
+		writefileFn(PROBE_FILE, "bloxui_read_ok")
+		local content = fn(PROBE_FILE)
+		CleanupProbeArtifacts()
+		assert(content == "bloxui_read_ok", "readfile returned unexpected content")
+	end,
+	appendfile = function(fn)
+		assert(EnsureProbeFolder(), "probe folder unavailable")
+		local writefileFn = ResolveRawGlobal("writefile")
+		local readfileFn = ResolveRawGlobal("readfile")
+		assert(type(writefileFn) == "function" and type(readfileFn) == "function", "writefile/readfile required")
+		writefileFn(PROBE_FILE, "bloxui_")
+		fn(PROBE_FILE, "append")
+		local content = readfileFn(PROBE_FILE)
+		CleanupProbeArtifacts()
+		assert(content == "bloxui_append", "appendfile content mismatch")
+	end,
+	listfiles = function(fn)
+		assert(EnsureProbeFolder(), "probe folder unavailable")
+		local writefileFn = ResolveRawGlobal("writefile")
+		if type(writefileFn) == "function" then
+			writefileFn(PROBE_FILE, "1")
+		end
+		local list = fn(PROBE_DIR)
+		CleanupProbeArtifacts()
+		assert(type(list) == "table", "listfiles did not return a table")
+	end,
+	delfile = function(fn)
+		assert(EnsureProbeFolder(), "probe folder unavailable")
+		local writefileFn = ResolveRawGlobal("writefile")
+		local isfileFn = ResolveRawGlobal("isfile")
+		assert(type(writefileFn) == "function" and type(isfileFn) == "function", "writefile/isfile required")
+		writefileFn(PROBE_FILE, "del")
+		assert(isfileFn(PROBE_FILE) == true, "failed staging file for delfile")
+		fn(PROBE_FILE)
+		local stillExists = isfileFn(PROBE_FILE)
+		CleanupProbeArtifacts()
+		assert(stillExists == false, "delfile did not delete file")
+	end,
+	["Drawing.new"] = function(fn)
+		local obj = fn("Line")
+		assert(obj ~= nil, "Drawing.new returned nil")
+		obj.Visible = false
+		if type(obj.Remove) == "function" then
+			obj:Remove()
+		elseif type(obj.Destroy) == "function" then
+			obj:Destroy()
+		end
+	end,
+	Drawing = function(tbl)
+		assert(type(tbl) == "table" and type(tbl.new) == "function", "Drawing.new missing")
+		FunctionalProbes["Drawing.new"](tbl.new)
+	end,
+	isrenderobj = function(fn)
+		local drawNew = ResolveRawGlobal("Drawing.new")
+		assert(type(drawNew) == "function", "Drawing.new required")
+		local obj = drawNew("Line")
+		obj.Visible = false
+		local ok = fn(obj) == true
+		if type(obj.Remove) == "function" then
+			obj:Remove()
+		end
+		assert(ok and fn({}) == false, "isrenderobj failed")
+	end,
+	getrenderproperty = function(fn)
+		local drawNew = ResolveRawGlobal("Drawing.new")
+		assert(type(drawNew) == "function", "Drawing.new required")
+		local obj = drawNew("Line")
+		obj.Visible = false
+		local val = fn(obj, "Visible")
+		if type(obj.Remove) == "function" then
+			obj:Remove()
+		end
+		assert(val == false, "getrenderproperty failed")
+	end,
+	setrenderproperty = function(fn)
+		local drawNew = ResolveRawGlobal("Drawing.new")
+		assert(type(drawNew) == "function", "Drawing.new required")
+		local obj = drawNew("Line")
+		fn(obj, "Visible", false)
+		local vis = obj.Visible
+		if type(obj.Remove) == "function" then
+			obj:Remove()
+		end
+		assert(vis == false, "setrenderproperty failed")
+	end,
+	cleardrawcache = function(fn)
+		assert(type(fn) == "function", "cleardrawcache not a function")
+	end,
+	getgenv = function(fn)
+		assert(type(fn()) == "table", "getgenv did not return a table")
+	end,
+	getrenv = function(fn)
+		assert(type(fn()) == "table", "getrenv did not return a table")
+	end,
+	newcclosure = function(fn)
+		local wrapped = fn(function(a: number)
+			return a + 7
+		end)
+		assert(type(wrapped) == "function" and wrapped(3) == 10, "newcclosure execution failed")
+	end,
+	iscclosure = function(fn)
+		assert(fn(print) == true and fn(function() end) == false, "iscclosure check failed")
+	end,
+	islclosure = function(fn)
+		assert(fn(function() end) == true and fn(print) == false, "islclosure check failed")
+	end,
+	checkcaller = function(fn)
+		assert(type(fn()) == "boolean", "checkcaller did not return boolean")
+	end,
+	identifyexecutor = function(fn)
+		local name = fn()
+		assert(type(name) == "string" and #name > 0, "identifyexecutor failed")
+	end,
+	getexecutorname = function(fn)
+		local name = fn()
+		assert(type(name) == "string" and #name > 0, "getexecutorname failed")
+	end,
+	loadstring = function(fn)
+		local chunk = fn("return 6 * 7")
+		assert(type(chunk) == "function" and chunk() == 42, "loadstring failed")
+	end,
+	getrawmetatable = function(fn)
+		local t = setmetatable({}, { __metatable = "locked", __index = { ok = 1 } })
+		local mt = fn(t)
+		assert(type(mt) == "table" and rawget(mt, "__metatable") == "locked", "getrawmetatable failed")
+	end,
+	setrawmetatable = function(fn)
+		local t = setmetatable({}, { __metatable = "locked" })
+		fn(t, { __index = { probe = 99 } })
+		assert((t :: any).probe == 99, "setrawmetatable failed")
+	end,
+	setreadonly = function(fn)
+		local t = table.freeze({ a = 1 })
+		fn(t, false)
+		;(t :: any).a = 2
+		fn(t, true)
+		assert(t.a == 2, "setreadonly failed")
+	end,
+	isreadonly = function(fn)
+		local t = table.freeze({})
+		assert(fn(t) == true and fn({}) == false, "isreadonly failed")
+	end,
+	hookfunction = function(fn)
+		local function target(x: number)
+			return x + 1
+		end
+		local function replacement(x: number)
+			return x + 10
+		end
+		local old = fn(target, replacement)
+		local res = target(5)
+		if type(old) == "function" then
+			pcall(fn, target, old)
+		end
+		assert(type(old) == "function" and res == 15, "hookfunction failed")
+	end,
+	replaceclosure = function(fn)
+		FunctionalProbes.hookfunction(fn)
+	end,
+	hookmetamethod = function(fn)
+		assert(type(fn) == "function", "hookmetamethod is not a function")
+		local getrawmt = ResolveRawGlobal("getrawmetatable")
+		if type(getrawmt) == "function" then
+			local mt = getrawmt(game)
+			assert(type(mt) == "table" and type(rawget(mt, "__namecall")) == "function", "raw game metatable unavailable")
+		end
+	end,
+	getnamecallmethod = function(fn)
+		local ok, res = pcall(fn)
+		assert(ok and (res == nil or type(res) == "string"), "getnamecallmethod failed")
+	end,
+	getconnections = function(fn)
+		local be = Instance.new("BindableEvent")
+		local conn = be.Event:Connect(function() end)
+		local list = fn(be.Event)
+		conn:Disconnect()
+		be:Destroy()
+		assert(type(list) == "table" and #list >= 1, "getconnections failed")
+	end,
+	firesignal = function(fn)
+		local be = Instance.new("BindableEvent")
+		local fired = false
+		local conn = be.Event:Connect(function(v)
+			fired = (v == 42)
+		end)
+		fn(be.Event, 42)
+		conn:Disconnect()
+		be:Destroy()
+		assert(fired == true, "firesignal did not trigger signal")
+	end,
+	getgc = function(fn)
+		local res = fn()
+		assert(type(res) == "table" and #res > 0, "getgc returned empty or non-table")
+	end,
+	filtergc = function(fn)
+		local res = fn("function", {})
+		assert(type(res) == "table", "filtergc did not return a table")
+	end,
+	getinstances = function(fn)
+		local res = fn()
+		assert(type(res) == "table" and #res > 0, "getinstances failed")
+	end,
+	getnilinstances = function(fn)
+		local res = fn()
+		assert(type(res) == "table", "getnilinstances failed")
+	end,
+	getloadedmodules = function(fn)
+		local res = fn()
+		assert(type(res) == "table", "getloadedmodules failed")
+	end,
+	getscripts = function(fn)
+		local res = fn()
+		assert(type(res) == "table", "getscripts failed")
+	end,
+	getrunningscripts = function(fn)
+		local res = fn()
+		assert(type(res) == "table", "getrunningscripts failed")
+	end,
+	["debug.getupvalue"] = function(fn)
+		local up = "bloxui_up"
+		local function sample()
+			return up
+		end
+		assert(fn(sample, 1) == "bloxui_up", "debug.getupvalue failed")
+	end,
+	["debug.getupvalues"] = function(fn)
+		local up = "bloxui_up"
+		local function sample()
+			return up
+		end
+		local list = fn(sample)
+		assert(type(list) == "table" and list[1] == "bloxui_up", "debug.getupvalues failed")
+	end,
+	["debug.setupvalue"] = function(fn)
+		local up = "old"
+		local function sample()
+			return up
+		end
+		fn(sample, 1, "new")
+		assert(sample() == "new", "debug.setupvalue failed")
+	end,
+	["debug.getconstant"] = function(fn)
+		local function sample()
+			return "bloxui_const_probe"
+		end
+		local c = fn(sample, 1)
+		assert(c ~= nil, "debug.getconstant failed")
+	end,
+	["debug.getconstants"] = function(fn)
+		local function sample()
+			return "bloxui_const_probe"
+		end
+		local list = fn(sample)
+		assert(type(list) == "table" and #list > 0, "debug.getconstants failed")
+	end,
+	["debug.getinfo"] = function(fn)
+		local info = fn(function() end)
+		assert(type(info) == "table", "debug.getinfo failed")
+	end,
+	["debug.getproto"] = function(fn)
+		local function outer()
+			local function inner()
+				return 1
+			end
+			return inner
+		end
+		assert(fn(outer, 1) ~= nil, "debug.getproto failed")
+	end,
+	["debug.getprotos"] = function(fn)
+		local function outer()
+			local function inner()
+				return 1
+			end
+			return inner
+		end
+		local list = fn(outer)
+		assert(type(list) == "table" and #list >= 1, "debug.getprotos failed")
+	end,
+	["debug.getstack"] = function(fn)
+		local function sample(a)
+			return fn(1)
+		end
+		assert(sample(123) ~= nil, "debug.getstack failed")
+	end,
+	["crypt.base64encode"] = function(fn)
+		assert(fn("bloxui") == "YmxveHVp", "crypt.base64encode failed")
+	end,
+	["crypt.base64decode"] = function(fn)
+		assert(fn("YmxveHVp") == "bloxui", "crypt.base64decode failed")
+	end,
+	base64_encode = function(fn)
+		assert(fn("bloxui") == "YmxveHVp", "base64_encode failed")
+	end,
+	base64_decode = function(fn)
+		assert(fn("YmxveHVp") == "bloxui", "base64_decode failed")
+	end,
+}
+
+local function ResolveExecutorFunction(path: string, forceReprobe: boolean?): boolean
+	if not forceReprobe and ProbeCache[path] ~= nil then
+		return ProbeCache[path]
+	end
+
+	local target = ResolveRawGlobal(path)
+	if type(target) ~= "function" and type(target) ~= "table" then
+		ProbeCache[path] = false
+		return false
+	end
+
+	local probe = FunctionalProbes[path]
+	if probe then
+		local ok = pcall(probe, target)
+		ProbeCache[path] = ok == true
+		return ok == true
+	end
+
+	if type(target) == "table" then
+		local hasMembers = next(target) ~= nil
+		ProbeCache[path] = hasMembers
+		return hasMembers
+	end
+
+	local getinfoFn = ResolveRawGlobal("debug.getinfo") or (type(debug) == "table" and (debug :: any).getinfo)
+	if type(getinfoFn) == "function" then
+		local okInfo, info = pcall(getinfoFn, target)
+		if not okInfo or type(info) ~= "table" then
+			ProbeCache[path] = false
+			return false
+		end
+	end
+
+	ProbeCache[path] = true
+	return true
+end
+
+function Library:RegisterFunctionProbe(functionName: string, probeFn: (fn: any) -> ())
+	if type(functionName) == "string" and type(probeFn) == "function" then
+		FunctionalProbes[functionName] = probeFn
+		ProbeCache[functionName] = nil
+	end
+end
+
+export type ExecutorCheckConfig = {
+	Functions: any?,
+	Features: { [string]: string | { string } }?,
+	Feature: string?,
+	Unload: boolean?,
+	UnloadOption: boolean?,
+	Title: string?,
+	Content: string?,
+	OkText: string?,
+	UnloadText: string?,
+	ForceReprobe: boolean?,
+	Silent: boolean?,
+	OnOk: (() -> ())?,
+	OnUnload: (() -> ())?,
+}
+
+function Library:ExecutorCheck(input: any, opts: ExecutorCheckConfig?): (boolean, { string }, { [string]: { string } })
+	local cfg: ExecutorCheckConfig
+	local rawSource: any
+
+	if type(input) == "table" and (
+		input.Functions ~= nil
+		or input.Features ~= nil
+		or input.Unload ~= nil
+		or input.UnloadOption ~= nil
+		or input.Title ~= nil
+		or input.Content ~= nil
+		or input.OkText ~= nil
+		or input.OnOk ~= nil
+		or input.OnUnload ~= nil
+		or input.ForceReprobe ~= nil
+		or input.Silent ~= nil
+	) then
+		cfg = input :: ExecutorCheckConfig
+		rawSource = cfg.Functions
+	else
+		cfg = (type(opts) == "table" and opts or {}) :: ExecutorCheckConfig
+		rawSource = input
+	end
+
+	local entries: { { fn: string, tag: string? } } = {}
+	local defaultTag = type(cfg.Feature) == "string" and cfg.Feature ~= "" and cfg.Feature or nil
+
+	local function addEntry(fnName: any, tag: string?)
+		if type(fnName) == "string" and fnName ~= "" then
+			table.insert(entries, { fn = fnName, tag = tag })
+		end
+	end
+
+	local function collectSource(source: any, inheritedTag: string?)
+		if type(source) == "string" then
+			addEntry(source, inheritedTag)
+		elseif type(source) == "table" then
+			if #source > 0 then
+				for _, item in ipairs(source) do
+					if type(item) == "string" then
+						addEntry(item, inheritedTag)
+					elseif type(item) == "table" then
+						local fnName = item.Function or item.Name or item[1]
+						local tag = item.Feature or item.Tag or item[2] or inheritedTag
+						if type(fnName) == "table" then
+							collectSource(fnName, tag)
+						else
+							addEntry(fnName, tag)
+						end
+					end
+				end
+			else
+				for k, v in pairs(source) do
+					if type(k) == "string" then
+						if type(v) == "string" or type(v) == "table" then
+							collectSource(v, k)
+						elseif v == true then
+							addEntry(k, inheritedTag)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if rawSource ~= nil then
+		collectSource(rawSource, defaultTag)
+	end
+	if type(cfg.Features) == "table" then
+		collectSource(cfg.Features, nil)
+	end
+	if #entries == 0 then
+		collectSource(LibraryExecutorFunctions, defaultTag)
+	end
+
+	local forceReprobe = cfg.ForceReprobe == true
+	local missingFlat: { string } = {}
+	local missingSeen: { [string]: boolean } = {}
+	local missingByFeature: { [string]: { string } } = {}
+	local featureOrder: { string } = {}
+	local untaggedMissing: { string } = {}
+
+	for _, entry in ipairs(entries) do
+		if not ResolveExecutorFunction(entry.fn, forceReprobe) then
+			if not missingSeen[entry.fn] then
+				missingSeen[entry.fn] = true
+				table.insert(missingFlat, entry.fn)
+			end
+			if entry.tag and entry.tag ~= "" then
+				if not missingByFeature[entry.tag] then
+					missingByFeature[entry.tag] = {}
+					table.insert(featureOrder, entry.tag)
+				end
+				if not table.find(missingByFeature[entry.tag], entry.fn) then
+					table.insert(missingByFeature[entry.tag], entry.fn)
+				end
+			else
+				if not table.find(untaggedMissing, entry.fn) then
+					table.insert(untaggedMissing, entry.fn)
+				end
+			end
+		end
+	end
+
+	if #missingFlat == 0 then
+		return true, missingFlat, missingByFeature
+	end
+
+	if cfg.Silent ~= true then
+		local lines: { string } = {}
+		if #featureOrder > 0 then
+			for _, featureName in ipairs(featureOrder) do
+				local fns = missingByFeature[featureName]
+				table.insert(lines, "• " .. featureName .. ": " .. table.concat(fns, ", "))
+			end
+			for _, fnName in ipairs(untaggedMissing) do
+				table.insert(lines, "• " .. fnName)
+			end
+		else
+			for _, fnName in ipairs(missingFlat) do
+				table.insert(lines, "• " .. fnName)
+			end
+		end
+
+		local header = cfg.Content
+			or (
+				(defaultTag and #featureOrder == 1 and featureOrder[1] == defaultTag)
+					and ("Your executor does not support the following functions required for " .. defaultTag .. ":")
+				or "Your executor does not support the following required functions:"
+			)
+
+		local bodyText = header .. "\n\n" .. table.concat(lines, "\n")
+		local allowUnload = (cfg.Unload == true) or (cfg.UnloadOption == true)
+
+		local buttons = {
+			{
+				Text = cfg.OkText or "OK",
+				Primary = true,
+				Callback = cfg.OnOk,
+			},
+		}
+
+		if allowUnload then
+			table.insert(buttons, {
+				Text = cfg.UnloadText or "Unload",
+				Callback = function()
+					if cfg.OnUnload then
+						Library:SafeCall(cfg.OnUnload)
+					end
+					self:Unload()
+				end,
+			})
+		end
+
+		self:MessageBox({
+			Title = cfg.Title or "Executor Unsupported",
+			Text = bodyText,
+			Width = 380,
+			Buttons = buttons,
+		})
+	end
+
+	return false, missingFlat, missingByFeature
+end
+
+--==============================================================================
 -- Finalize
 --==============================================================================
 
@@ -5610,5 +6276,17 @@ if getgenv then getgenv().BloxUI = Library end
 shared.BloxUI = Library
 
 Library.LoadTime = os.clock() - LoadStart
+
+if Config.CheckExecutor ~= false then
+	task.defer(function()
+		if not Library._unloaded then
+			Library:ExecutorCheck({
+				Functions = LibraryExecutorFunctions,
+				Feature = "BloxUI",
+				Unload = false,
+			})
+		end
+	end)
+end
 
 return Library
