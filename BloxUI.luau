@@ -5621,6 +5621,10 @@ function Library:CreateSettingsPage(window, watermark, keybindList, options: Set
 			settingsSection:Toggle({ Name = "Watermark Ping", Flag = "WatermarkPing", Default = watermark.ShowPing ~= false,
 				Callback = function(v) watermark:SetShowPing(v) end })
 		end
+		if watermark.SetShowGameName then
+			settingsSection:Toggle({ Name = "Watermark Game Name", Flag = "WatermarkGameName", Default = watermark.ShowGameName ~= false,
+				Callback = function(v) watermark:SetShowGameName(v) end })
+		end
 		if watermark.SetShowSubText then
 			settingsSection:Toggle({ Name = "Watermark Subtext", Flag = "WatermarkSubtext", Default = watermark.ShowSubText ~= false,
 				Callback = function(v) watermark:SetShowSubText(v) end })
