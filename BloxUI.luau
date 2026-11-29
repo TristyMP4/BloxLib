@@ -4227,9 +4227,10 @@ function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkCon
 	Create("UICorner", { Parent = bar, CornerRadius = UDim.new(0, 2) })
 
 	local function makeSeparator(order: number)
-		return Create("Frame", { Parent = frame, Size = UDim2.fromOffset(1, 12), BorderSizePixel = 0,
-			LayoutOrder = order, Visible = false, BackgroundColor3 = Color3.fromRGB(44, 44, 56),
-			ThemeTag = { BackgroundColor3 = "Outline" } })
+		-- High-contrast vertical divider between each visible watermark item.
+		return Create("Frame", { Parent = frame, Size = UDim2.fromOffset(2, 16), BorderSizePixel = 0,
+			LayoutOrder = order, Visible = false, BackgroundColor3 = Color3.fromRGB(202, 243, 255),
+			BackgroundTransparency = 0.2, ThemeTag = { BackgroundColor3 = "Accent" } })
 	end
 	local function makeLabel(value: string, order: number, visible: boolean, color: Color3?)
 		return MakeText(frame, value, { AutomaticSize = Enum.AutomaticSize.XY, LayoutOrder = order,
@@ -4248,23 +4249,16 @@ function Library:Watermark(text: (string | WatermarkConfig)?, opts: WatermarkCon
 	local pingLabel = makeLabel("0 ms", 9, config.ShowPing, WM_GOOD)
 
 	local function refreshSeparators()
-		local visible = {}
-		if config.ShowPrimaryText then visible[#visible + 1] = "primary" end
-		if config.ShowGameName then visible[#visible + 1] = "game" end
-		if config.ShowSubText then visible[#visible + 1] = "sub" end
-		if config.ShowFPS then visible[#visible + 1] = "fps" end
-		if config.ShowPing then visible[#visible + 1] = "ping" end
-		local separators = {game = sepGame, sub = sepSub, fps = sepFPS, ping = sepPing}
-		local previous
-		for _, key in ipairs(visible) do
-			if previous and separators[key] then separators[key].Visible = true end
-			previous = key
+		-- A divider is shown immediately before each visible item except the first.
+		local hasPrevious = false
+		local function setDivider(divider, itemVisible)
+			divider.Visible = itemVisible and hasPrevious
+			if itemVisible then hasPrevious = true end
 		end
-		-- A separator belongs to the item on its right.
-		sepGame.Visible = config.ShowGameName and (config.ShowPrimaryText)
-		sepSub.Visible = config.ShowSubText and (config.ShowPrimaryText or config.ShowGameName)
-		sepFPS.Visible = config.ShowFPS and (config.ShowPrimaryText or config.ShowGameName or config.ShowSubText)
-		sepPing.Visible = config.ShowPing and (config.ShowPrimaryText or config.ShowGameName or config.ShowSubText or config.ShowFPS)
+		setDivider(sepGame, config.ShowGameName)
+		setDivider(sepSub, config.ShowSubText)
+		setDivider(sepFPS, config.ShowFPS)
+		setDivider(sepPing, config.ShowPing)
 	end
 	local function syncVisibility()
 		primaryLabel.Visible = config.ShowPrimaryText
