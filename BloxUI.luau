@@ -5063,11 +5063,18 @@ function Library:Loader(opts)
 	return handle
 end
 
---- A modal message box. opts: { Title, Text, Buttons = { {Text=, Callback=, Primary=bool}, ... } }.
+--- A modal message box. opts: { Title, Text, Highlight, Closable, Draggable, OnClose,
+--- Buttons = { {Text=, Callback=, Primary=bool, Highlight=bool}, ... } }.
+--- Highlight defaults to true (existing behaviour: Primary / Confirm / OK use Accent fill).
+--- Set Highlight = false for no highlighted button, or pass a button index/text to highlight one.
 --- Convenience: opts.Confirm / opts.Cancel callbacks create Yes/No buttons.
 function Library:MessageBox(opts)
 	opts = opts or {}
-	local _, panel, close = buildModal(opts.Width or 340, {})
+	local _, panel, close = buildModal(opts.Width or 340, {
+		Closable = opts.Closable,
+		Draggable = opts.Draggable,
+		OnClose = opts.OnClose,
+	})
 
 	MakeText(panel, opts.Title or "Notice", { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 0,
 		FontFace = Font.fromEnum(Enum.Font.GothamBold), TextSize = 16, TextXAlignment = Enum.TextXAlignment.Center })
@@ -5085,6 +5092,7 @@ function Library:MessageBox(opts)
 		if #buttons == 0 then buttons = { { Text = "OK", Primary = true } } end
 	end
 
+	local allowHighlight = opts.Highlight ~= false
 	local stackVertically = #buttons > 2
 	if not stackVertically and #buttons == 2 then
 		local len1 = #(tostring(buttons[1] and buttons[1].Text or ""))
@@ -5102,13 +5110,23 @@ function Library:MessageBox(opts)
 	for i, b in buttons do
 		local btn = ElementSkin(row, 24)
 		btn.LayoutOrder = i
-		if b.Primary then
+		local isHighlighted = false
+		if allowHighlight then
+			if type(opts.Highlight) == "number" then
+				isHighlighted = (i == opts.Highlight)
+			elseif type(opts.Highlight) == "string" then
+				isHighlighted = (b.Text == opts.Highlight)
+			else
+				isHighlighted = (b.Primary == true) or (b.Highlight == true)
+			end
+		end
+		if isHighlighted then
 			Theme.Retag(btn, { BackgroundColor3 = "Accent" })
 			btn.BackgroundColor3 = Theme.Values.Accent
 		end
 		MakeText(btn, b.Text or "OK", { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center,
-			TextColor3 = b.Primary and Color3.fromRGB(14, 17, 15) or Color3.fromRGB(235, 235, 235),
-			ThemeTag = b.Primary and { TextColor3 = "Background" } or { TextColor3 = "Text" } })
+			TextColor3 = isHighlighted and Color3.fromRGB(14, 17, 15) or Color3.fromRGB(235, 235, 235),
+			ThemeTag = isHighlighted and { TextColor3 = "Background" } or { TextColor3 = "Text" } })
 		btn.MouseButton1Click:Connect(function()
 			close()
 			if b.Callback then Library:SafeCall(b.Callback) end
@@ -5362,6 +5380,39 @@ function Library:KeySystem(opts)
 			TextColor3 = Theme.Values.Accent, ThemeTag = { TextColor3 = "Accent" } })
 		bindHover(lb, Theme.Values.Element, Theme.Values["Hovered Element"])
 		maid:GiveTask(lb.MouseButton1Click:Connect(function()
+			if link.MessageBox then
+				local mb = type(link.MessageBox) == "function" and link.MessageBox(handle) or link.MessageBox
+				if type(mb) == "table" then
+					local mbOpts = table.clone(mb)
+					if mbOpts.Highlight == nil then mbOpts.Highlight = false end
+					if type(mbOpts.Buttons) == "table" then
+						local wrapped = {}
+						for idx, b in mbOpts.Buttons do
+							if type(b) == "table" then
+								local copy = table.clone(b)
+								local origCb = copy.Callback
+								copy.Callback = function()
+									if origCb then Library:SafeCall(origCb, handle) end
+									if copy.Url and copy.Url ~= "" then
+										if setclipboard then pcall(setclipboard, copy.Url) end
+										note.Text = "Key link copied — open it in your browser, finish the checkpoints, then paste your key here."
+										setProgress(0.5)
+										Library:Notification({ Title = "Key System", Description = "Link copied to clipboard.", Type = "info", Duration = 4 })
+									end
+								end
+								wrapped[idx] = copy
+							end
+						end
+						mbOpts.Buttons = wrapped
+					end
+					Library:MessageBox(mbOpts)
+				end
+				return
+			end
+			if type(link.Callback) == "function" then
+				Library:SafeCall(link.Callback, handle)
+				return
+			end
 			if link.Url and setclipboard then pcall(setclipboard, link.Url) end
 			note.Text = "Key link copied — open it in your browser, finish the checkpoints, then paste your key here."
 			setProgress(0.5)
