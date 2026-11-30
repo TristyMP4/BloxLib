@@ -1378,6 +1378,7 @@ local Tooltip = {} do
 		tip     = { c = Color3.fromRGB(120, 230, 150), t = "TIP" },
 		warning = { c = Color3.fromRGB(245, 170, 90),  t = "WARNING" },
 		error   = { c = Color3.fromRGB(245, 110, 110), t = "ERROR" },
+		premium = { c = Color3.fromRGB(245, 205, 85),  t = "PREMIUM" },
 	}
 
 	-- place near the cursor but keep the whole tooltip on screen
@@ -1857,17 +1858,23 @@ local MARKER_TYPES = {
 -- A circular i / ! marker that shows a tooltip on hover (tips, warnings…).
 function Components.InfoMarker(parent, text: string, kind: string?, maid)
 	local data = MARKER_TYPES[kind or "info"] or MARKER_TYPES.info
+	local isPremiumMarker = kind == "premium"
 	local marker = Create("TextButton", { Parent = parent, Text = "", AutoButtonColor = false,
-		Size = UDim2.fromOffset(16, 16), BorderSizePixel = 0, BackgroundColor3 = data.color() })
-	Create("UICorner", { Parent = marker, CornerRadius = UDim.new(1, 0) })
-	Create("UIStroke", { Parent = marker, Thickness = 1, Transparency = 0.4,
-		Color = Color3.fromRGB(0, 0, 0), ThemeTag = { Color = "Text Stroke" } })
+		Size = UDim2.fromOffset(16, 16), BorderSizePixel = 0,
+		BackgroundTransparency = isPremiumMarker and 1 or 0,
+		BackgroundColor3 = data.color() })
+	if not isPremiumMarker then
+		Create("UICorner", { Parent = marker, CornerRadius = UDim.new(1, 0) })
+		Create("UIStroke", { Parent = marker, Thickness = 1, Transparency = 0.4,
+			Color = Color3.fromRGB(0, 0, 0), ThemeTag = { Color = "Text Stroke" } })
+	end
 	Create("TextLabel", { Parent = marker, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
-		FontFace = Font.fromEnum(Enum.Font.GothamBold), Text = data.glyph, TextSize = 12,
+		FontFace = Font.fromEnum(Enum.Font.GothamBold), Text = data.glyph, TextSize = isPremiumMarker and 14 or 12,
 		TextYAlignment = Enum.TextYAlignment.Center, TextXAlignment = Enum.TextXAlignment.Center,
-		TextColor3 = Color3.fromRGB(14, 17, 15), ThemeTag = { TextColor3 = "Background" } })
-	if kind == "premium" then
-		Tooltip.Bind(marker, PREMIUM_TOOLTIP, maid)
+		TextColor3 = isPremiumMarker and data.color() or Color3.fromRGB(14, 17, 15),
+		ThemeTag = isPremiumMarker and {} or { TextColor3 = "Background" } })
+	if isPremiumMarker then
+		Tooltip.Bind(marker, PREMIUM_TOOLTIP, maid, "premium")
 	elseif text and text ~= "" then
 		Tooltip.Bind(marker, text, maid, kind or "info")
 	end
@@ -1992,7 +1999,7 @@ function Components.Toggle(data)
 		self.Value = false
 		Library.Flags[self.Flag] = false
 		Components.InfoMarker(sub, nil, "premium", maid)
-		Tooltip.Bind(row, PREMIUM_TOOLTIP, maid)
+		Tooltip.Bind(row, PREMIUM_TOOLTIP, maid, "premium")
 	else
 		self:Set(data.Default and true or false)
 		if data.Tooltip then Tooltip.Bind(row, data.Tooltip, maid) end
