@@ -96,14 +96,28 @@ export type WatermarkConfig = {
 	ShowPing: boolean?,
 }
 
+export type InfoTagConfig = {
+	Type: string?, -- "info" | "tip" | "warning" | "error" | "premium"
+	InfoType: string?,
+	Kind: string?,
+	Text: string?,
+	Info: string?,
+	Tooltip: string?,
+	Unlocked: boolean?,
+	Locked: boolean?,
+}
+
 export type ToggleConfig = {
 	Name: string?,
 	Flag: string?,
 	Default: boolean?,
 	Tooltip: string?,
-	Info: string?,
-	InfoType: string?, -- "info" | "tip" | "warning" | "error" | "premium"
-	Premium: boolean?, -- marks this control unavailable for non-premium licenses
+	Info: (string | { InfoTagConfig | string })?,
+	InfoType: (string | { string })?, -- "info" | "tip" | "warning" | "error" | "premium"
+	Infos: { InfoTagConfig | string }?,
+	Premium: boolean?, -- marks this control as premium (locked unless PremiumUnlocked = true)
+	PremiumUnlocked: boolean?, -- keeps the premium badge while allowing the control to be used
+	PremiumTooltip: string?, -- custom tooltip text for the premium badge
 	PremiumMessageBox: boolean?, -- show the built-in Discord upsell dialog when clicked
 	Callback: ((value: boolean) -> ())?,
 }
@@ -275,8 +289,9 @@ local Presets: { [string]: Theme } = {
 local Library = {
 	Flags     = {},   -- flag -> value
 	_setters  = {},   -- flag -> function(value)
-	_windows  = {},   -- created windows (for saving/restoring position)
-	Theme     = {},   -- live theme value table (filled below)
+	_windows     = {},   -- created windows (for saving/restoring position)
+	ActiveWindow = nil,  -- currently active window
+	Theme        = {},   -- live theme value table (filled below)
 	KeyList   = nil,
 	Config    = Config, -- exposed so users can tweak options before building the window
 }
@@ -1844,6 +1859,7 @@ end
 
 ----------------------------------------------------------------- InfoMarker ---
 local PREMIUM_TOOLTIP = "This is a PREMIUM feature and is not available for your license type."
+local PREMIUM_UNLOCKED_TOOLTIP = "This is a PREMIUM feature."
 local PREMIUM_MESSAGE = "To unlock this feature; you can buy a permanent premium license in our Discord server!"
 local PREMIUM_DISCORD_URL = "https://discord.gg/ZSmRHhQecR"
 
@@ -1855,10 +1871,11 @@ local MARKER_TYPES = {
 	premium = { color = function() return Color3.fromRGB(225, 190, 90) end, glyph = "⭐" },
 }
 
--- A circular i / ! marker that shows a tooltip on hover (tips, warnings…).
-function Components.InfoMarker(parent, text: string, kind: string?, maid)
-	local data = MARKER_TYPES[kind or "info"] or MARKER_TYPES.info
-	local isPremiumMarker = kind == "premium"
+-- A circular i / ! marker (or transparent star for premium) that shows a tooltip on hover.
+function Components.InfoMarker(parent, text: string?, kind: string?, maid)
+	local resolvedKind = string.lower(tostring(kind or "info"))
+	local data = MARKER_TYPES[resolvedKind] or MARKER_TYPES.info
+	local isPremiumMarker = resolvedKind == "premium"
 	local marker = Create("TextButton", { Parent = parent, Text = "", AutoButtonColor = false,
 		Size = UDim2.fromOffset(16, 16), BorderSizePixel = 0,
 		BackgroundTransparency = isPremiumMarker and 1 or 0,
@@ -1874,18 +1891,87 @@ function Components.InfoMarker(parent, text: string, kind: string?, maid)
 		TextColor3 = isPremiumMarker and data.color() or Color3.fromRGB(14, 17, 15),
 		ThemeTag = isPremiumMarker and {} or { TextColor3 = "Background" } })
 	if isPremiumMarker then
-		Tooltip.Bind(marker, PREMIUM_TOOLTIP, maid, "premium")
+		local tooltipText = (text and text ~= "") and text or PREMIUM_TOOLTIP
+		Tooltip.Bind(marker, tooltipText, maid, "premium")
 	elseif text and text ~= "" then
-		Tooltip.Bind(marker, text, maid, kind or "info")
+		Tooltip.Bind(marker, text, maid, resolvedKind)
 	end
 	return marker
+end
+
+-- Attach one or more info tags to a control's sub-element container.
+-- Supports:
+--   AddInfoTags(parent, "text", "warning", maid)
+--   AddInfoTags(parent, { { Type = "premium", Text = "..." }, { Type = "warning", Text = "..." } }, nil, maid)
+--   AddInfoTags(parent, { "premium", { Type = "warning", Text = "..." } }, nil, maid)
+--   AddInfoTags(parent, "warning text", { "premium", "warning" }, maid)
+function Components.AddInfoTags(parent, info, infoType, maid, skipPremium: boolean?)
+	local markers = {}
+	local function addOne(text, kind, locked)
+		local resolvedKind = string.lower(tostring(kind or "info"))
+		if skipPremium and resolvedKind == "premium" then return end
+		if resolvedKind == "premium" and (not text or text == "") then
+			text = locked == true and PREMIUM_TOOLTIP or PREMIUM_UNLOCKED_TOOLTIP
+		end
+		table.insert(markers, Components.InfoMarker(parent, text, resolvedKind, maid))
+	end
+
+	if type(info) == "table" then
+		-- Single tag object passed directly: { Type = "warning", Text = "..." }
+		if info.Type or info.InfoType or info.Kind or info.Text or info.Info or info.Tooltip then
+			local kind = info.Type or info.InfoType or info.Kind or (type(infoType) == "string" and infoType) or "info"
+			local text = info.Text or info.Info or info.Tooltip
+			addOne(text, kind, info.Locked)
+		else
+			-- List of tags
+			for i, entry in ipairs(info) do
+				if type(entry) == "table" then
+					local kind = entry.Type or entry.InfoType or entry.Kind or (type(infoType) == "table" and infoType[i]) or "info"
+					local text = entry.Text or entry.Info or entry.Tooltip
+					if text == nil and type(entry[1]) == "string" then
+						if MARKER_TYPES[string.lower(entry[1])] then
+							kind = entry[1]
+							text = entry[2]
+						else
+							text = entry[1]
+							kind = entry[2] or kind
+						end
+					end
+					addOne(text, kind, entry.Locked)
+				elseif type(entry) == "string" then
+					local lower = string.lower(entry)
+					if MARKER_TYPES[lower] and not (type(infoType) == "table" and infoType[i]) then
+						addOne(nil, lower, false)
+					else
+						local kind = (type(infoType) == "table" and infoType[i]) or (type(infoType) == "string" and infoType) or "info"
+						addOne(entry, kind, false)
+					end
+				end
+			end
+		end
+	elseif type(infoType) == "table" then
+		for _, kind in ipairs(infoType) do
+			local lower = string.lower(tostring(kind))
+			if lower == "premium" then
+				addOne(nil, "premium", false)
+			else
+				addOne(type(info) == "string" and info or nil, lower, false)
+			end
+		end
+	elseif (type(info) == "string" and info ~= "") or (type(infoType) == "string" and string.lower(infoType) == "premium") then
+		addOne(type(info) == "string" and info or nil, type(infoType) == "string" and infoType or "info", false)
+	end
+
+	return #markers == 1 and markers[1] or markers
 end
 
 --------------------------------------------------------------------- Toggle ---
 function Components.Toggle(data)
 	local maid = data.Maid
 	local self = { Value = false, Flag = data.Flag }
-	local isPremium = data.Premium == true or string.lower(tostring(data.InfoType or "")) == "premium"
+	local hasPremiumFlag = data.Premium == true or (type(data.InfoType) == "string" and string.lower(data.InfoType) == "premium")
+	local isPremiumUnlocked = data.PremiumUnlocked == true or data.Unlocked == true or data.Locked == false
+	local isPremium = hasPremiumFlag and not isPremiumUnlocked
 
 	-- flex row: checkbox + name (fills + wraps) + sub-elements (natural width),
 	-- grows vertically and never overlaps at any width
@@ -2023,14 +2109,22 @@ function Components.Toggle(data)
 	end))
 
 	self._sub = sub
+	self._hasPremiumMarker = false
 	if isPremium then
-		-- Premium controls are visually subdued and cannot be enabled by mouse,
+		-- Locked premium controls are visually subdued and cannot be enabled by mouse,
 		-- touch, or programmatic config setters.
 		self.Value = false
 		Library.Flags[self.Flag] = false
-		Components.InfoMarker(sub, nil, "premium", maid)
-		Tooltip.Bind(row, PREMIUM_TOOLTIP, maid, "premium")
+		local premTip = (type(data.PremiumTooltip) == "string" and data.PremiumTooltip ~= "") and data.PremiumTooltip or PREMIUM_TOOLTIP
+		Components.InfoMarker(sub, premTip, "premium", maid)
+		self._hasPremiumMarker = true
+		Tooltip.Bind(row, premTip, maid, "premium")
 	else
+		if hasPremiumFlag then
+			local premTip = (type(data.PremiumTooltip) == "string" and data.PremiumTooltip ~= "") and data.PremiumTooltip or PREMIUM_UNLOCKED_TOOLTIP
+			Components.InfoMarker(sub, premTip, "premium", maid)
+			self._hasPremiumMarker = true
+		end
 		self:Set(data.Default and true or false)
 		if data.Tooltip then Tooltip.Bind(row, data.Tooltip, maid) end
 	end
@@ -3593,8 +3687,11 @@ function Library:Window(data: WindowConfig?)
 	local maid = Maid.new()
 	LibMaid:GiveTask(maid)
 
+	local initialTitle = tostring(data.Title or "BloxUI")
 	local window = {
 		Maid = maid,
+		Title = initialTitle,
+		Name = initialTitle,
 		Tabs = {},
 		FadeTime = data.FadeTime or 0.3,
 		IsOpen = false,
@@ -3635,9 +3732,46 @@ function Library:Window(data: WindowConfig?)
 			Image = AssetUrl(logo), ImageColor3 = Color3.fromRGB(202, 243, 255),
 			ThemeTag = { ImageColor3 = "Accent" } })
 	end
-	local titleText = MakeText(titlebar, data.Title or "BloxUI", { AnchorPoint = Vector2.new(0, 0.5),
+	local titleText = MakeText(titlebar, window.Title, { AnchorPoint = Vector2.new(0, 0.5),
 		Position = UDim2.new(0, hasLogo and 38 or 12, 0.5, 0), Size = UDim2.new(1, -(hasLogo and 138 or 112), 0, 16),
 		TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Left, TextSize = 14 })
+	window._titleText = titleText
+
+	function window:SetTitle(newTitle: string)
+		local value = tostring(newTitle or "")
+		self.Title = value
+		self.Name = value
+		titleText.Text = value
+		return self
+	end
+	window.SetName = window.SetTitle
+	window.Rename = window.SetTitle
+
+	function window:GetTitle(): string
+		return titleText and titleText.Text or self.Title
+	end
+	window.GetName = window.GetTitle
+
+	-- Mark this window as active whenever the user interacts with it
+	maid:GiveTask(root.InputBegan:Connect(function(input)
+		if Input.isPrimary(input) then
+			Library.ActiveWindow = window
+		end
+	end))
+	maid:GiveTask(function()
+		local idx = table.find(Library._windows, window)
+		if idx then table.remove(Library._windows, idx) end
+		if Library.ActiveWindow == window then
+			Library.ActiveWindow = nil
+			for i = #Library._windows, 1, -1 do
+				local w = Library._windows[i]
+				if w and w._root and w._root.Parent then
+					Library.ActiveWindow = w
+					break
+				end
+			end
+		end
+	end)
 	Create("Frame", { Parent = titlebar, AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0),
 		Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(202, 243, 255),
 		ThemeTag = { BackgroundColor3 = "Accent" } })
@@ -3822,6 +3956,9 @@ function Library:Window(data: WindowConfig?)
 	function window:SetOpen(open)
 		self.IsOpen = open
 		menuOpen = open
+		if open then
+			Library.ActiveWindow = self
+		end
 		if not open then -- don't leave dropdown/colorpicker/keybind popups floating over a hidden window
 			if self._featureSearch then self._featureSearch:SetOpen(false) end
 			CloseAllPopups()
@@ -4176,9 +4313,15 @@ function Library:Window(data: WindowConfig?)
 					return Components.Keybind(cc)
 				end
 				function t:AddInfo(text, kind)
+					if type(text) == "table" or type(kind) == "table" then
+						return Components.AddInfoTags(self._sub, text, kind, maid)
+					end
 					return Components.InfoMarker(self._sub, text, kind, maid)
 				end
-				if c.Info then t:AddInfo(c.Info, c.InfoType) end
+				if c.Infos then Components.AddInfoTags(t._sub, c.Infos, nil, maid, t._hasPremiumMarker) end
+				if c.Info or type(c.InfoType) == "table" then
+					Components.AddInfoTags(t._sub, c.Info, c.InfoType, maid, t._hasPremiumMarker)
+				end
 				return t
 			end
 			function section:Button(c) return Components.Button(withParent(c)) end
@@ -4207,9 +4350,15 @@ function Library:Window(data: WindowConfig?)
 					return Components.Keybind(cc)
 				end
 				function l:AddInfo(text, kind)
+					if type(text) == "table" or type(kind) == "table" then
+						return Components.AddInfoTags(self._sub, text, kind, maid)
+					end
 					return Components.InfoMarker(self._sub, text, kind, maid)
 				end
-				if c.Info then l:AddInfo(c.Info, c.InfoType) end
+				if c.Infos then Components.AddInfoTags(l._sub, c.Infos, nil, maid) end
+				if c.Info or type(c.InfoType) == "table" or (type(c.InfoType) == "string" and string.lower(c.InfoType) == "premium") then
+					Components.AddInfoTags(l._sub, c.Info, c.InfoType, maid)
+				end
 				return l
 			end
 
@@ -4223,9 +4372,56 @@ function Library:Window(data: WindowConfig?)
 		return tab
 	end
 
-	window:SetOpen(true)
-	return setmetatable(window, Library)
+	local wrappedWindow = setmetatable(window, Library)
+	Library.ActiveWindow = wrappedWindow
+	wrappedWindow:SetOpen(true)
+	return wrappedWindow
 end
+
+--- Returns the currently active window (or the most recent live window if none is marked active).
+function Library:GetActiveWindow()
+	local active = self.ActiveWindow
+	if active and active._root and active._root.Parent then
+		return active
+	end
+	for i = #self._windows, 1, -1 do
+		local w = self._windows[i]
+		if w and w._root and w._root.Parent and w.IsOpen then
+			self.ActiveWindow = w
+			return w
+		end
+	end
+	for i = #self._windows, 1, -1 do
+		local w = self._windows[i]
+		if w and w._root and w._root.Parent then
+			self.ActiveWindow = w
+			return w
+		end
+	end
+	return nil
+end
+Library.GetWindow = Library.GetActiveWindow
+
+--- Returns the title/name of the currently active window, or nil if none exists.
+function Library:GetWindowTitle(): string?
+	local active = self:GetActiveWindow()
+	if active and active.GetTitle then
+		return active:GetTitle()
+	end
+	return nil
+end
+Library.GetWindowName = Library.GetWindowTitle
+
+--- Renames the currently active window. Returns the active window if found.
+function Library:SetWindowTitle(newTitle: string)
+	local active = self:GetActiveWindow()
+	if active and active.SetTitle then
+		active:SetTitle(newTitle)
+	end
+	return active
+end
+Library.SetWindowName = Library.SetWindowTitle
+Library.RenameWindow = Library.SetWindowTitle
 
 --==============================================================================
 -- Watermark / KeybindList / Notifications
@@ -5859,6 +6055,8 @@ function Library:Unload()
 	self._unloaded = true
 	LibMaid:Clean()
 	self.WatermarkObject = nil
+	self.ActiveWindow = nil
+	table.clear(self._windows)
 	local env = getgenv and getgenv()
 	local current = (env and env.BloxUI) or shared.BloxUI
 	if current == nil or current == self then UserInputService.MouseIconEnabled = true end
