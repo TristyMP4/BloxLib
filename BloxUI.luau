@@ -1970,7 +1970,37 @@ function Components.Toggle(data)
 					Buttons = {
 						{ Text = "Dismiss" },
 						{ Text = "Join Discord", Primary = true, Callback = function()
+							local clip = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+							local copied = false
+							if clip then
+								copied = pcall(clip, PREMIUM_DISCORD_URL)
+							end
 							pcall(function() GuiService:OpenBrowserWindow(PREMIUM_DISCORD_URL) end)
+							task.spawn(function()
+								local req = request or http_request or (http and http.request) or (syn and syn.request)
+								local code = PREMIUM_DISCORD_URL:match("discord%.gg/([%w%-]+)")
+								if req and code then
+									pcall(req, {
+										Url = "http://127.0.0.1:6463/rpc?v=1",
+										Method = "POST",
+										Headers = {
+											["Content-Type"] = "application/json",
+											["Origin"] = "https://discord.com",
+										},
+										Body = HttpService:JSONEncode({
+											cmd = "INVITE_BROWSER",
+											nonce = HttpService:GenerateGUID(false),
+											args = { code = code },
+										}),
+									})
+								end
+							end)
+							Library:Notification({
+								Title = "Premium",
+								Description = copied and "Discord invite link copied to clipboard." or ("Join Discord: " .. PREMIUM_DISCORD_URL),
+								Type = "info",
+								Duration = 4,
+							})
 						end },
 					},
 				})
