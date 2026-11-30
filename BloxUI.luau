@@ -101,6 +101,10 @@ export type ToggleConfig = {
 	Flag: string?,
 	Default: boolean?,
 	Tooltip: string?,
+	Info: string?,
+	InfoType: string?, -- "info" | "tip" | "warning" | "error" | "premium"
+	Premium: boolean?, -- marks this control unavailable for non-premium licenses
+	PremiumMessageBox: boolean?, -- show the built-in Discord upsell dialog when clicked
 	Callback: ((value: boolean) -> ())?,
 }
 
@@ -1838,11 +1842,16 @@ local function ElementSkin(parent, height)
 end
 
 ----------------------------------------------------------------- InfoMarker ---
+local PREMIUM_TOOLTIP = "This is a PREMIUM feature and is not available for your license type."
+local PREMIUM_MESSAGE = "To unlock this feature; you can buy a permanent premium license in our Discord server!"
+local PREMIUM_DISCORD_URL = "https://discord.gg/ZSmRHhQecR"
+
 local MARKER_TYPES = {
 	info    = { color = function() return Color3.fromRGB(110, 170, 245) end, glyph = "i" },
 	tip     = { color = function() return Color3.fromRGB(120, 230, 150) end, glyph = "i" },
 	warning = { color = function() return Color3.fromRGB(245, 170, 90) end,  glyph = "!" },
 	error   = { color = function() return Color3.fromRGB(245, 110, 110) end, glyph = "!" },
+	premium = { color = function() return Color3.fromRGB(225, 190, 90) end, glyph = "⭐" },
 }
 
 -- A circular i / ! marker that shows a tooltip on hover (tips, warnings…).
@@ -1857,7 +1866,11 @@ function Components.InfoMarker(parent, text: string, kind: string?, maid)
 		FontFace = Font.fromEnum(Enum.Font.GothamBold), Text = data.glyph, TextSize = 12,
 		TextYAlignment = Enum.TextYAlignment.Center, TextXAlignment = Enum.TextXAlignment.Center,
 		TextColor3 = Color3.fromRGB(14, 17, 15), ThemeTag = { TextColor3 = "Background" } })
-	if text and text ~= "" then Tooltip.Bind(marker, text, maid, kind or "info") end
+	if kind == "premium" then
+		Tooltip.Bind(marker, PREMIUM_TOOLTIP, maid)
+	elseif text and text ~= "" then
+		Tooltip.Bind(marker, text, maid, kind or "info")
+	end
 	return marker
 end
 
@@ -1865,6 +1878,7 @@ end
 function Components.Toggle(data)
 	local maid = data.Maid
 	local self = { Value = false, Flag = data.Flag }
+	local isPremium = data.Premium == true or string.lower(tostring(data.InfoType or "")) == "premium"
 
 	-- flex row: checkbox + name (fills + wraps) + sub-elements (natural width),
 	-- grows vertically and never overlaps at any width
@@ -1896,6 +1910,11 @@ function Components.Toggle(data)
 		LayoutOrder = 1, Size = UDim2.new(0, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
 		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
 	})
+	if isPremium then
+		text.TextTransparency = 0.35
+		box.BackgroundTransparency = 0.35
+		check.ImageTransparency = 1
+	end
 	Create("UIFlexItem", { Parent = text, FlexMode = Enum.UIFlexMode.Fill })
 
 	-- sub-elements (colorpicker/keybind) take natural width to the right of the name
@@ -1913,6 +1932,7 @@ function Components.Toggle(data)
 	function self:SetVisibility(b) row.Visible = b end
 
 	function self:Set(value: boolean)
+		if isPremium then return end
 		self.Value = value and true or false
 		Library.Flags[self.Flag] = self.Value
 		if self.Value then
@@ -1932,7 +1952,26 @@ function Components.Toggle(data)
 		if data.Callback then Library:SafeCall(data.Callback, self.Value) end
 	end
 
-	maid:GiveTask(row.MouseButton1Click:Connect(function() self:Set(not self.Value) end))
+	maid:GiveTask(row.MouseButton1Click:Connect(function()
+		if isPremium then
+			if data.PremiumMessageBox == true then
+				Library:MessageBox({
+					Title = "Premium feature",
+					Text = PREMIUM_MESSAGE,
+					Closable = true,
+					Highlight = "Join Discord",
+					Buttons = {
+						{ Text = "Dismiss" },
+						{ Text = "Join Discord", Primary = true, Callback = function()
+							pcall(function() GuiService:OpenBrowserWindow(PREMIUM_DISCORD_URL) end)
+						end },
+					},
+				})
+			end
+			return
+		end
+		self:Set(not self.Value)
+	end))
 	maid:GiveTask(row.MouseEnter:Connect(function()
 		if not self.Value then
 			Theme.Retag(box, { BackgroundColor3 = "Hovered Element" })
@@ -1947,9 +1986,20 @@ function Components.Toggle(data)
 	end))
 
 	self._sub = sub
-	self:Set(data.Default and true or false)
-	registerSetter(self.Flag, function(v) self:Set(v) end, maid)
-	if data.Tooltip then Tooltip.Bind(row, data.Tooltip, maid) end
+	if isPremium then
+		-- Premium controls are visually subdued and cannot be enabled by mouse,
+		-- touch, or programmatic config setters.
+		self.Value = false
+		Library.Flags[self.Flag] = false
+		Components.InfoMarker(sub, nil, "premium", maid)
+		Tooltip.Bind(row, PREMIUM_TOOLTIP, maid)
+	else
+		self:Set(data.Default and true or false)
+		if data.Tooltip then Tooltip.Bind(row, data.Tooltip, maid) end
+	end
+	registerSetter(self.Flag, function(v)
+		if not isPremium then self:Set(v) end
+	end, maid)
 	if data._SearchRegister then data._SearchRegister(data.Name or "Toggle", row, "Toggle", data) end
 	return self
 end
