@@ -355,12 +355,13 @@ local function matchesGesture(input, origin)
 	return input.UserInputType == Enum.UserInputType.MouseMovement
 end
 
-local function computeWindowGeometry(viewport, size, position, scale)
+local function computeWindowGeometry(viewport, size, position, scale, margin)
 	scale = math.clamp(scale, 0.5, 2)
-	local width = math.clamp(size.X, 1, math.max(1, (viewport.X - 24) / scale))
-	local height = math.clamp(size.Y, 1, math.max(1, (viewport.Y - 24) / scale))
-	local x = math.clamp(position.X, width * scale / 2 + 12, math.max(width * scale / 2 + 12, viewport.X - width * scale / 2 - 12))
-	local y = math.clamp(position.Y, height * scale / 2 + 12, math.max(height * scale / 2 + 12, viewport.Y - height * scale / 2 - 12))
+	local pad = margin or 12
+	local width = math.clamp(size.X, 1, math.max(1, (viewport.X - pad * 2) / scale))
+	local height = math.clamp(size.Y, 1, math.max(1, (viewport.Y - pad * 2) / scale))
+	local x = math.clamp(position.X, width * scale / 2 + pad, math.max(width * scale / 2 + pad, viewport.X - width * scale / 2 - pad))
+	local y = math.clamp(position.Y, height * scale / 2 + pad, math.max(height * scale / 2 + pad, viewport.Y - height * scale / 2 - pad))
 	return Vector2.new(width, height), Vector2.new(x, y)
 end
 
@@ -887,19 +888,46 @@ local function SurfaceAlpha(base: number): number
 end
 
 -- Global UI scale: a UIScale per top-level surface, driven together.
+-- On Mobile, applies a gentle responsive auto-scale for compact phone screens so
+-- the UI fits comfortably without squishing controls or flooding the entire screen.
 local ScaleInstances: { Instance } = {}
+local HolderRef: ScreenGui? = nil
+local function getEffectiveScale(): number
+	local base = math.clamp(Config.Scale or 1, 0.5, 2)
+	if Device.Mode ~= "Mobile" then
+		return base
+	end
+	local vp = HolderRef and HolderRef.AbsoluteSize or Vector2.zero
+	if vp.X <= 0 or vp.Y <= 0 then
+		return base
+	end
+	local shortSide = math.min(vp.X, vp.Y)
+	local autoFactor = 1
+	if shortSide < 360 then
+		autoFactor = 0.80
+	elseif shortSide < 430 then
+		autoFactor = 0.88
+	elseif shortSide < 520 then
+		autoFactor = 0.94
+	end
+	return math.clamp(base * autoFactor, 0.5, 2)
+end
+local function refreshScales()
+	local eff = getEffectiveScale()
+	for i = #ScaleInstances, 1, -1 do
+		if not pcall(function() ScaleInstances[i].Scale = eff end) then
+			table.remove(ScaleInstances, i)
+		end
+	end
+end
 local function trackScale(guiObject: Instance): Instance
-	local s = Create("UIScale", { Parent = guiObject, Scale = Config.Scale })
+	local s = Create("UIScale", { Parent = guiObject, Scale = getEffectiveScale() })
 	table.insert(ScaleInstances, s)
 	return s
 end
 local function ApplyScale(n: number)
 	Config.Scale = math.clamp(n, 0.5, 2)
-	for i = #ScaleInstances, 1, -1 do
-		if not pcall(function() ScaleInstances[i].Scale = Config.Scale end) then
-			table.remove(ScaleInstances, i)
-		end
-	end
+	refreshScales()
 	for _, window in Library._windows do
 		if window.FitToViewport then window:FitToViewport() end
 	end
@@ -1020,7 +1048,7 @@ local function MakeResizable(frame: GuiObject, minSize: Vector2, maid)
 		BackgroundTransparency = 1,
 	})
 	local function fitGrip()
-		local dimension = Device.Mode == "Mobile" and 40 / Config.Scale or 16
+		local dimension = Device.Mode == "Mobile" and 28 or 16
 		grip.Size = UDim2.fromOffset(dimension, dimension)
 	end
 	fitGrip()
@@ -1055,16 +1083,21 @@ local function MakeResizable(frame: GuiObject, minSize: Vector2, maid)
 	maid:GiveTask(grip.InputBegan:Connect(function(input)
 		if Input.isPrimary(input) then
 			-- work in pre-scale offset units so the grip tracks 1:1 at any UI scale
-			startSize, startPos = frame.AbsoluteSize / Config.Scale, input.Position
+			local effScale = getEffectiveScale()
+			startSize, startPos = frame.AbsoluteSize / effScale, input.Position
 			if stopMove then stopMove() end
 			stopMove = Input.On("Changed", function(inp)
 				if matchesGesture(inp, input) then
-					local delta = (inp.Position - startPos) / Config.Scale
-					local viewport = frame.Parent.AbsoluteSize / Config.Scale
-					local maxWidth, maxHeight = math.max(1, viewport.X - 24 / Config.Scale), math.max(1, viewport.Y - 24 / Config.Scale)
+					local s = getEffectiveScale()
+					local delta = (inp.Position - startPos) / s
+					local viewport = frame.Parent.AbsoluteSize / s
+					local pad = Device.Mode == "Mobile" and 16 or 24
+					local maxWidth, maxHeight = math.max(1, viewport.X - pad / s), math.max(1, viewport.Y - pad / s)
+					local minW = Device.Mode == "Mobile" and 280 or minSize.X
+					local minH = Device.Mode == "Mobile" and 220 or minSize.Y
 					frame.Size = UDim2.fromOffset(
-						math.clamp(startSize.X + delta.X, math.min(Device.Mode == "Mobile" and 280 / Config.Scale or minSize.X, maxWidth), maxWidth),
-						math.clamp(startSize.Y + delta.Y, math.min(minSize.Y, maxHeight), maxHeight))
+						math.clamp(startSize.X + delta.X, math.min(minW, maxWidth), maxWidth),
+						math.clamp(startSize.Y + delta.Y, math.min(minH, maxHeight), maxHeight))
 				end
 			end)
 			local conn
@@ -1104,8 +1137,12 @@ local Holder = Create("ScreenGui", {
 	DisplayOrder = 999,
 	ResetOnSpawn = false,
 })
+HolderRef = Holder
 LibMaid:GiveTask(Holder)
 protectGui(Holder)
+LibMaid:GiveTask(Holder:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+	refreshScales()
+end))
 
 local UnusedHolder = Create("ScreenGui", {
 	Parent = Parent,
@@ -1273,11 +1310,20 @@ local function CreatePopup(anchorTo: GuiObject, maid, exclusive: boolean?)
 			Anchors[frame] = function()
 				local ap, as = anchorTo.AbsolutePosition, anchorTo.AbsoluteSize
 				local viewport, height = Holder.AbsoluteSize, frame.AbsoluteSize.Y
-				local below = ap.Y + as.Y + 6
-				local y = below + height <= viewport.Y - 8 and below or ap.Y - height - 6
-				frame.Position = UDim2.fromOffset(math.clamp(ap.X, 8, math.max(8, viewport.X - as.X - 8)),
+				local spaceBelow = viewport.Y - (ap.Y + as.Y + 6) - 8
+				local spaceAbove = (ap.Y - 6) - 8
+				local below = ap.Y + as.Y + 4
+				local above = ap.Y - height - 4
+				local y
+				if height <= spaceBelow or spaceBelow >= spaceAbove then
+					y = below
+				else
+					y = above
+				end
+				local w = math.min(math.max(as.X, 140), math.max(1, viewport.X - 16))
+				frame.Position = UDim2.fromOffset(math.clamp(ap.X, 8, math.max(8, viewport.X - w - 8)),
 					math.clamp(y, 8, math.max(8, viewport.Y - height - 8)))
-				frame.Size = UDim2.fromOffset(math.min(as.X, math.max(1, viewport.X - 16)), 0)
+				frame.Size = UDim2.fromOffset(w, 0)
 			end
 			Anchors[frame]()
 		else
@@ -1396,22 +1442,31 @@ local Tooltip = {} do
 		premium = { c = Color3.fromRGB(245, 205, 85),  t = "PREMIUM" },
 	}
 
-	-- place near the cursor but keep the whole tooltip on screen
-	local function place()
-		local m = MousePos()
+	-- place near the cursor (or anchored to target on touch) while keeping on screen
+	local active = false
+	local currentGui: GuiObject? = nil
+	local touchPinned = false
+
+	local function place(anchorGui: GuiObject?)
 		local vp = Holder.AbsoluteSize
 		local fw, fh = frame.AbsoluteSize.X, frame.AbsoluteSize.Y
+		if touchPinned and anchorGui and anchorGui.Parent then
+			local ap, as = anchorGui.AbsolutePosition, anchorGui.AbsoluteSize
+			local px = math.clamp(ap.X + as.X / 2 - fw / 2, 8, math.max(8, vp.X - fw - 8))
+			local py = (ap.Y - fh - 8 >= 8) and (ap.Y - fh - 8) or math.clamp(ap.Y + as.Y + 8, 8, math.max(8, vp.Y - fh - 8))
+			frame.Position = UDim2.fromOffset(px, py)
+			return
+		end
+		local m = MousePos()
 		local px = math.clamp(m.X + 14, 4, math.max(4, vp.X - fw - 4))
 		local py = math.clamp(m.Y + 16, 4, math.max(4, vp.Y - fh - 4))
 		frame.Position = UDim2.fromOffset(px, py)
 	end
 
-	local active = false
-	local currentGui: GuiObject? = nil
-
 	local function hide()
 		frame.Visible = false
 		active = false
+		touchPinned = false
 		currentGui = nil
 	end
 	hideTooltip = hide -- let popups hide the tooltip when they open
@@ -1424,9 +1479,17 @@ local Tooltip = {} do
 		return m.X >= p.X and m.X <= p.X + s.X and m.Y >= p.Y and m.Y <= p.Y + s.Y
 	end
 
+	-- dismiss touch-pinned tooltips on tap outside
+	LibMaid:GiveTask(Input.On("Began", function(input)
+		if not active or not touchPinned or not Input.isPrimary(input) then return end
+		if currentGui and isMouseOver(currentGui, input) then return end
+		if isMouseOver(frame, input) then hide(); return end
+		hide()
+	end))
+
 	-- follow the pointer only while a tooltip is shown and the mouse moves
 	LibMaid:GiveTask(Input.On("Changed", function(input)
-		if not active or not Input.isMove(input) then return end
+		if not active or touchPinned or not Input.isMove(input) then return end
 		-- hide if a popup (dropdown/colorpicker/keybind list) is open — the tooltip
 		-- would otherwise float over it — or if the pointer left the bound element
 		-- (e.g. a popup opened on top, so MouseLeave never fired).
@@ -1437,7 +1500,7 @@ local Tooltip = {} do
 		end
 	end))
 
-	function Tooltip.Bind(gui: GuiObject, text: string, maid, kind: string?)
+	function Tooltip.Bind(gui: GuiObject, text: string, maid, kind: string?, tapTrigger: boolean?)
 		local k = kind and TOOLTIP_KINDS[kind]
 		local display = text
 		if k then
@@ -1446,27 +1509,41 @@ local Tooltip = {} do
 				:format(math.floor(c.R * 255), math.floor(c.G * 255), math.floor(c.B * 255), k.t, text)
 		end
 		local plain = (k and ("[" .. k.t .. "] ") or "") .. text -- for measuring (no rich tags)
-		maid:GiveTask(gui.MouseEnter:Connect(function()
-			-- don't pop a tooltip while a popup is open: it would render over the list
+		local function show(pinned: boolean)
 			if next(OpenPopups) ~= nil then return end
+			local maxW = math.min(MAX_TT_W, math.max(140, Holder.AbsoluteSize.X - 32))
 			label.Text = display
 			local ok, b = pcall(function()
-				return game:GetService("TextService"):GetTextSize(plain, 13, Enum.Font.Gotham, Vector2.new(MAX_TT_W, 100000))
+				return game:GetService("TextService"):GetTextSize(plain, 13, Enum.Font.Gotham, Vector2.new(maxW, 100000))
 			end)
 			if ok and b then
 				label.Size = UDim2.fromOffset(math.ceil(b.X) + 4, math.ceil(b.Y))
 			else
-				label.Size = UDim2.fromOffset(MAX_TT_W, 40)
+				label.Size = UDim2.fromOffset(maxW, 40)
 			end
 			currentGui = gui
+			touchPinned = pinned
 			frame.Visible = true
 			active = true
-			place()
-			task.defer(place)
+			place(gui)
+			task.defer(function() if currentGui == gui and active then place(gui) end end)
+		end
+		maid:GiveTask(gui.MouseEnter:Connect(function()
+			if Device.Mode == "Mobile" and tapTrigger then return end
+			show(false)
 		end))
 		maid:GiveTask(gui.MouseLeave:Connect(function()
-			if currentGui == gui then hide() end
+			if currentGui == gui and not touchPinned then hide() end
 		end))
+		if tapTrigger and gui:IsA("GuiButton") then
+			maid:GiveTask(gui.MouseButton1Click:Connect(function()
+				if currentGui == gui and active and touchPinned then
+					hide()
+				else
+					show(true)
+				end
+			end))
+		end
 	end
 end
 
@@ -1824,10 +1901,27 @@ local function removeRefresher(list, callback)
 	if index then table.remove(list, index) end
 end
 
+local function lockParentScroll(gui: Instance): () -> ()
+	local scroller = gui:FindFirstAncestorOfClass("ScrollingFrame")
+	if not scroller or not scroller.ScrollingEnabled then
+		return function() end
+	end
+	scroller.ScrollingEnabled = false
+	local released = false
+	return function()
+		if released then return end
+		released = true
+		if scroller and scroller.Parent then
+			scroller.ScrollingEnabled = true
+		end
+	end
+end
+
 local function trackTouchTarget(gui, minimum, unscaled)
 	local constraint = Create("UISizeConstraint", { Parent = gui })
 	local function refresh()
-		constraint.MinSize = Vector2.new(0, Device.Mode == "Mobile" and minimum / (unscaled and 1 or Config.Scale) or 0)
+		local eff = unscaled and 1 or math.max(0.75, getEffectiveScale())
+		constraint.MinSize = Vector2.new(0, Device.Mode == "Mobile" and math.round(minimum / math.min(1, eff)) or 0)
 	end
 	refresh()
 	table.insert(DeviceRefreshers, refresh)
@@ -1835,7 +1929,7 @@ local function trackTouchTarget(gui, minimum, unscaled)
 end
 
 -- A reusable bordered element button skin (Element bg + gradient + outline)
-local function ElementSkin(parent, height)
+local function ElementSkin(parent, height, mobileHeight)
 	local btn = Create("TextButton", {
 		Parent = parent, Text = "", AutoButtonColor = false,
 		Size = UDim2.new(1, 0, 0, height),
@@ -1853,7 +1947,7 @@ local function ElementSkin(parent, height)
 	})
 	local stroke = Stroke(btn, "Outline")
 	Corner(btn)
-	trackTouchTarget(btn, 44)
+	trackTouchTarget(btn, mobileHeight or math.max(height, 30))
 	return btn, stroke
 end
 
@@ -1880,6 +1974,13 @@ function Components.InfoMarker(parent, text: string?, kind: string?, maid)
 		Size = UDim2.fromOffset(16, 16), BorderSizePixel = 0,
 		BackgroundTransparency = isPremiumMarker and 1 or 0,
 		BackgroundColor3 = data.color() })
+	local function fitMarker()
+		local sz = Device.Mode == "Mobile" and 18 or 16
+		marker.Size = UDim2.fromOffset(sz, sz)
+	end
+	fitMarker()
+	table.insert(DeviceRefreshers, fitMarker)
+	marker.Destroying:Once(function() removeRefresher(DeviceRefreshers, fitMarker) end)
 	if not isPremiumMarker then
 		Create("UICorner", { Parent = marker, CornerRadius = UDim.new(1, 0) })
 		Create("UIStroke", { Parent = marker, Thickness = 1, Transparency = 0.4,
@@ -1892,9 +1993,9 @@ function Components.InfoMarker(parent, text: string?, kind: string?, maid)
 		ThemeTag = isPremiumMarker and {} or { TextColor3 = "Background" } })
 	if isPremiumMarker then
 		local tooltipText = (text and text ~= "") and text or PREMIUM_TOOLTIP
-		Tooltip.Bind(marker, tooltipText, maid, "premium")
+		Tooltip.Bind(marker, tooltipText, maid, "premium", true)
 	elseif text and text ~= "" then
-		Tooltip.Bind(marker, text, maid, resolvedKind)
+		Tooltip.Bind(marker, text, maid, resolvedKind, true)
 	end
 	return marker
 end
@@ -1974,14 +2075,14 @@ function Components.Toggle(data)
 	local isPremium = hasPremiumFlag and not isPremiumUnlocked
 
 	-- flex row: checkbox + name (fills + wraps) + sub-elements (natural width),
-	-- grows vertically and never overlaps at any width
+	-- grows vertically and stays vertically aligned on both PC and Mobile
 	local row = Create("TextButton", {
 		Parent = data.Parent, Text = "", AutoButtonColor = false,
-		Size = UDim2.new(1, 0, 0, 15), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 0, 18), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, BorderSizePixel = 0,
 	})
-	trackTouchTarget(row, 44)
+	trackTouchTarget(row, 28)
 	Create("UIListLayout", { Parent = row, FillDirection = Enum.FillDirection.Horizontal,
-		VerticalAlignment = Enum.VerticalAlignment.Top, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder })
+		VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder })
 
 	local box = Create("Frame", {
 		Parent = row, LayoutOrder = 0,
@@ -2001,7 +2102,7 @@ function Components.Toggle(data)
 	-- name fills remaining width and wraps in it
 	local text = MakeText(row, data.Name or "Toggle", {
 		LayoutOrder = 1, Size = UDim2.new(0, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
-		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
 	})
 	if isPremium then
 		text.TextTransparency = 0.35
@@ -2013,8 +2114,17 @@ function Components.Toggle(data)
 	-- sub-elements (colorpicker/keybind) take natural width to the right of the name
 	local sub = Create("Frame", {
 		Parent = row, BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.X,
-		LayoutOrder = 2, Size = UDim2.new(0, 0, 0, 15),
+		LayoutOrder = 2, Size = UDim2.new(0, 0, 0, 18),
 	})
+	local function fitToggle()
+		local mobile = Device.Mode == "Mobile"
+		local bsz = mobile and 16 or 14
+		box.Size = UDim2.fromOffset(bsz, bsz)
+		sub.Size = UDim2.new(0, 0, 0, mobile and 22 or 16)
+	end
+	fitToggle()
+	table.insert(DeviceRefreshers, fitToggle)
+	row.Destroying:Once(function() removeRefresher(DeviceRefreshers, fitToggle) end)
 	Create("UIListLayout", { Parent = sub, FillDirection = Enum.FillDirection.Horizontal,
 		HorizontalAlignment = Enum.HorizontalAlignment.Right,
 		VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 6),
@@ -2200,37 +2310,61 @@ function Components.Slider(data)
 	local suffix = data.Suffix or ""
 
 	local container = Create("Frame", { Parent = data.Parent, BackgroundTransparency = 1,
-		Size = UDim2.new(1, 0, 0, 28), BorderSizePixel = 0 })
-	MakeText(container, data.Name or "Slider", { Size = UDim2.new(1, -54, 0, 15),
-		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
-	-- editable value shown in a clear little input box (click to type a number)
-	local valueBox = Create("Frame", { Parent = container, AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, 0, 0, -1), Size = UDim2.new(0, 34, 0, 16), AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(1, 0, 0, 30), BorderSizePixel = 0 })
+	local header = Create("Frame", { Parent = container, BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 18), BorderSizePixel = 0 })
+	MakeText(header, data.Name or "Slider", { Size = UDim2.new(1, -58, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+		TextTruncate = Enum.TextTruncate.AtEnd })
+	-- editable value shown in a compact pill box (click/tap to type a number)
+	local valueBox = Create("Frame", { Parent = header, AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.new(0, 36, 0, 18), AutomaticSize = Enum.AutomaticSize.X,
 		BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(30, 36, 31), BackgroundTransparency = 0.35,
 		ThemeTag = { BackgroundColor3 = "Element" } })
 	Corner(valueBox, 3)
 	local vstroke = Stroke(valueBox, "Outline")
 	Create("UIPadding", { Parent = valueBox, PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) })
-	local valueText = Create("TextBox", { Parent = valueBox, FontFace = GetFont(), TextSize = 13,
+	local valueText = Create("TextBox", { Parent = valueBox, FontFace = GetFont(), TextSize = 12,
 		Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
 		Text = "", ClearTextOnFocus = false, TextColor3 = Color3.fromRGB(235, 235, 235),
 		TextXAlignment = Enum.TextXAlignment.Center, ThemeTag = { TextColor3 = "Text" } })
 	TextStroke(valueText)
 	FocusHighlight(valueText, vstroke, maid)
 
-	local bar = Create("TextButton", { Parent = container, Text = "", AutoButtonColor = false,
+	-- transparent touch hit target wrapping a sleek visual track + circular knob
+	local hitBar = Create("TextButton", { Parent = container, Text = "", AutoButtonColor = false,
 		AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0),
-		Size = UDim2.new(1, 0, 0, 10), BorderColor3 = Color3.fromRGB(12, 12, 12), BorderSizePixel = 2,
+		Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, BorderSizePixel = 0 })
+	local bar = Create("Frame", { Parent = hitBar, AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(1, 0, 0, 8),
+		BorderColor3 = Color3.fromRGB(12, 12, 12), BorderSizePixel = 2,
 		BackgroundColor3 = Color3.fromRGB(30, 36, 31),
 		ThemeTag = { BackgroundColor3 = "Element", BorderColor3 = "Border" } })
-	trackTouchTarget(container, 76)
-	trackTouchTarget(valueBox, 36)
-	trackTouchTarget(bar, 32)
 	Stroke(bar, "Outline")
-	Corner(bar)
+	Create("UICorner", { Parent = bar, CornerRadius = UDim.new(1, 0) })
 	local fill = Create("Frame", { Parent = bar, Size = UDim2.fromScale(0.5, 1), BorderSizePixel = 0,
 		BackgroundColor3 = Color3.fromRGB(202, 243, 255), ThemeTag = { BackgroundColor3 = "Accent" } })
+	Create("UICorner", { Parent = fill, CornerRadius = UDim.new(1, 0) })
 	addGlow(fill) -- neon glow that tracks the fill width
+	local knob = Create("Frame", { Parent = hitBar, AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(10, 10), BorderSizePixel = 0, ZIndex = 4,
+		BackgroundColor3 = Color3.fromRGB(245, 245, 245), ThemeTag = { BackgroundColor3 = "Text" } })
+	Create("UICorner", { Parent = knob, CornerRadius = UDim.new(1, 0) })
+	Stroke(knob, "Border")
+
+	local function fitSlider()
+		local mobile = Device.Mode == "Mobile"
+		container.Size = UDim2.new(1, 0, 0, mobile and 44 or 32)
+		header.Size = UDim2.new(1, 0, 0, mobile and 20 or 16)
+		valueBox.Size = UDim2.new(0, mobile and 40 or 34, 0, mobile and 20 or 16)
+		hitBar.Size = UDim2.new(1, 0, 0, mobile and 22 or 14)
+		bar.Size = UDim2.new(1, 0, 0, mobile and 8 or 7)
+		local ksz = mobile and 14 or 10
+		knob.Size = UDim2.fromOffset(ksz, ksz)
+	end
+	fitSlider()
+	table.insert(DeviceRefreshers, fitSlider)
+	container.Destroying:Once(function() removeRefresher(DeviceRefreshers, fitSlider) end)
 
 	function self:Get() return self.Value end
 	function self:SetVisibility(b) container.Visible = b end
@@ -2247,6 +2381,8 @@ function Components.Slider(data)
 		local span = maxV - minV
 		local alpha = span ~= 0 and (value - minV) / span or 0 -- guard Min == Max (0/0 = NaN)
 		Tween.To(fill, { Size = UDim2.new(alpha, 0, 1, 0) },
+			Tween.Info(nil, Enum.EasingStyle.Quart))
+		Tween.To(knob, { Position = UDim2.new(alpha, 0, 0.5, 0) },
 			Tween.Info(nil, Enum.EasingStyle.Quart))
 		-- format to the step's decimal places to avoid binary-float artifacts
 		valueText.Text = string.format("%." .. places .. "f", value) .. suffix
@@ -2266,18 +2402,26 @@ function Components.Slider(data)
 		local rel = (InputPos(input).X - bar.AbsolutePosition.X) / w
 		self:Set(minV + (maxV - minV) * math.clamp(rel, 0, 1))
 	end
-	-- subscribe to pointer-move ONLY while dragging (no permanent per-slider listener)
-	local stopMove
-	maid:GiveTask(function() if stopMove then stopMove() end end)
-	maid:GiveTask(bar.InputBegan:Connect(function(input)
+	-- subscribe to pointer-move ONLY while dragging (locks parent scroll on touch)
+	local stopMove, unlockScroll
+	maid:GiveTask(function()
+		if stopMove then stopMove(); stopMove = nil end
+		if unlockScroll then unlockScroll(); unlockScroll = nil end
+	end)
+	maid:GiveTask(hitBar.InputBegan:Connect(function(input)
 		if Input.isPrimary(input) then
 			setFrom(input)
 			if stopMove then stopMove() end
+			if unlockScroll then unlockScroll() end
+			if input.UserInputType == Enum.UserInputType.Touch then
+				unlockScroll = lockParentScroll(container)
+			end
 			stopMove = Input.On("Changed", function(inp) if matchesGesture(inp, input) then setFrom(inp) end end)
 			local conn
 			conn = input.Changed:Connect(function()
 				if input.UserInputState == Enum.UserInputState.End then
 					if stopMove then stopMove(); stopMove = nil end
+					if unlockScroll then unlockScroll(); unlockScroll = nil end
 					conn:Disconnect()
 				end
 			end)
@@ -2285,7 +2429,7 @@ function Components.Slider(data)
 		end
 	end))
 	-- scroll the wheel over the bar to nudge by one step
-	maid:GiveTask(bar.InputChanged:Connect(function(input)
+	maid:GiveTask(hitBar.InputChanged:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseWheel then
 			self:Set(self.Value + input.Position.Z * decimals)
 		end
@@ -2487,10 +2631,10 @@ function Components.Textbox(data)
 	local self = { Value = "", Flag = data.Flag }
 	local container = Create("Frame", { Parent = data.Parent, BackgroundTransparency = 1,
 		Size = UDim2.new(1, 0, 0, 40), BorderSizePixel = 0 })
-	trackTouchTarget(container, 68)
-	MakeText(container, data.Name or "Textbox", { Size = UDim2.new(1, 0, 0, 15),
+	trackTouchTarget(container, 48)
+	MakeText(container, data.Name or "Textbox", { Size = UDim2.new(1, 0, 0, 16),
 		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
-	local bg, bgStroke = ElementSkin(container, 20)
+	local bg, bgStroke = ElementSkin(container, 22, 28)
 	bg.AnchorPoint = Vector2.new(0, 1)
 	bg.Position = UDim2.new(0, 0, 1, 0)
 	local input = Create("TextBox", { Parent = bg, FontFace = GetFont(), TextSize = 13,
@@ -2548,18 +2692,19 @@ function Components.Dropdown(data)
 
 	local container = Create("Frame", { Parent = data.Parent, BackgroundTransparency = 1,
 		Size = UDim2.new(1, 0, 0, 40), BorderSizePixel = 0 })
-	trackTouchTarget(container, 68)
-	MakeText(container, data.Name or "Dropdown", { Size = UDim2.new(1, 0, 0, 15),
+	trackTouchTarget(container, 48)
+	MakeText(container, data.Name or "Dropdown", { Size = UDim2.new(1, 0, 0, 16),
 		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
-	local box = ElementSkin(container, 20)
+	local box = ElementSkin(container, 22, 28)
 	box.AnchorPoint = Vector2.new(0, 1)
 	box.Position = UDim2.new(0, 0, 1, 0)
 	local valueText = MakeText(box, "--", { AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 8, 0.5, 0), Size = UDim2.new(1, -28, 0, 15),
-		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+		Position = UDim2.new(0, 8, 0.5, 0), Size = UDim2.new(1, -28, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+		TextTruncate = Enum.TextTruncate.AtEnd })
 	-- chevron points down when closed (asset's natural orientation is right → +90)
 	local icon = Create("ImageLabel", { Parent = box, AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -5, 0.5, 0), Size = UDim2.fromOffset(14, 14), BackgroundTransparency = 1,
+		Position = UDim2.new(1, -6, 0.5, 0), Size = UDim2.fromOffset(14, 14), BackgroundTransparency = 1,
 		Rotation = 90, ScaleType = Enum.ScaleType.Fit, Image = "rbxassetid://113229176886493",
 		ImageColor3 = Color3.fromRGB(202, 243, 255), ThemeTag = { ImageColor3 = "Accent" } })
 
@@ -2572,8 +2717,8 @@ function Components.Dropdown(data)
 	local searchInput
 	if data.Search then
 		local searchBg = Create("Frame", { Parent = popup.Frame, BackgroundTransparency = 1,
-			Size = UDim2.new(1, 0, 0, 16), LayoutOrder = 0, BorderSizePixel = 0 })
-		trackTouchTarget(searchBg, 44, true)
+			Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 0, BorderSizePixel = 0 })
+		trackTouchTarget(searchBg, 28, true)
 		searchInput = Create("TextBox", { Parent = searchBg, FontFace = GetFont(), TextSize = 13,
 			Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ClearTextOnFocus = false,
 			TextColor3 = Color3.fromRGB(235, 235, 235), TextXAlignment = Enum.TextXAlignment.Left,
@@ -2584,8 +2729,8 @@ function Components.Dropdown(data)
 	-- multi-select: a Select-all / Clear header
 	if data.Multi then
 		local ac = Create("Frame", { Parent = popup.Frame, BackgroundTransparency = 1, LayoutOrder = 1,
-			Size = UDim2.new(1, 0, 0, 18) })
-		trackTouchTarget(ac, 44, true)
+			Size = UDim2.new(1, 0, 0, 20) })
+		trackTouchTarget(ac, 26, true)
 		Create("UIListLayout", { Parent = ac, FillDirection = Enum.FillDirection.Horizontal,
 			HorizontalFlex = Enum.UIFlexAlignment.Fill, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
 		local function mini(text, cb)
@@ -2617,8 +2762,9 @@ function Components.Dropdown(data)
 	-- height = content, capped at MAX_LIST_H (scrolls beyond that)
 	local function fitList()
 		keepCapability()
-		list.Size = UDim2.new(1, 0, 0, math.min(listLayout.AbsoluteContentSize.Y, MAX_LIST_H,
-			math.max(44, Holder.AbsoluteSize.Y - 160)))
+		local maxCap = Device.Mode == "Mobile" and math.min(MAX_LIST_H, math.max(90, Holder.AbsoluteSize.Y * 0.42))
+			or math.min(MAX_LIST_H, math.max(44, Holder.AbsoluteSize.Y - 160))
+		list.Size = UDim2.new(1, 0, 0, math.min(listLayout.AbsoluteContentSize.Y, maxCap))
 	end
 	maid:GiveTask(listLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(fitList))
 	maid:GiveTask(Holder:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitList))
@@ -2732,10 +2878,10 @@ function Components.Dropdown(data)
 			or { TextColor3 = "Text", BackgroundColor3 = "Hovered Element" }
 		local btn = Create("TextButton", { Parent = list, FontFace = GetFont(), TextSize = 13,
 			Text = name, AutoButtonColor = false, BackgroundTransparency = 1, BorderSizePixel = 0,
-			TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.new(1, 0, 0, 20), ZIndex = 51,
+			TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.new(1, 0, 0, 22), ZIndex = 51,
 			TextColor3 = paint or Color3.fromRGB(235, 235, 235), BackgroundColor3 = Color3.fromRGB(37, 42, 45),
 			ThemeTag = tag })
-		trackTouchTarget(btn, 44, true)
+		trackTouchTarget(btn, 28, true)
 		if tint then
 			-- saturated tones sit on a mid-grey row; a dark stroke keeps them legible
 			-- and reads as the glow the game puts behind its own rarity text
@@ -2856,6 +3002,13 @@ function Components.Colorpicker(data)
 	local swatch = Create("TextButton", { Parent = data.Parent, Text = "", AutoButtonColor = false,
 		Size = UDim2.fromOffset(15, 15), BorderColor3 = Color3.fromRGB(12, 12, 12), BorderSizePixel = 2,
 		BackgroundColor3 = Color3.fromRGB(255, 255, 255), ThemeTag = { BorderColor3 = "Border" } })
+	local function fitSwatch()
+		local sz = Device.Mode == "Mobile" and 18 or 15
+		swatch.Size = UDim2.fromOffset(sz, sz)
+	end
+	fitSwatch()
+	table.insert(DeviceRefreshers, fitSwatch)
+	swatch.Destroying:Once(function() removeRefresher(DeviceRefreshers, fitSwatch) end)
 	Stroke(swatch, "Outline")
 	Corner(swatch, 3)
 
@@ -2961,8 +3114,14 @@ function Components.Colorpicker(data)
 			win.Parent = Holder
 			Anchors[win] = function()
 				local ap, as = swatch.AbsolutePosition, swatch.AbsoluteSize
-				win.Position = UDim2.fromOffset(ap.X, ap.Y + as.Y + 6)
+				local vp = Holder.AbsoluteSize
+				local w, h = win.AbsoluteSize.X, win.AbsoluteSize.Y
+				local px = math.clamp(ap.X, 8, math.max(8, vp.X - w - 8))
+				local below = ap.Y + as.Y + 6
+				local py = (below + h <= vp.Y - 8) and below or math.clamp(ap.Y - h - 6, 8, math.max(8, vp.Y - h - 8))
+				win.Position = UDim2.fromOffset(px, py)
 			end
+			Anchors[win]()
 		else
 			OpenPopups[self] = nil
 			Anchors[win] = nil
@@ -2981,17 +3140,25 @@ function Components.Colorpicker(data)
 	-- dragging the palette / hue / alpha. InputPos() maps the event's own position
 	-- (mouse OR touch) into AbsolutePosition space, so the marker tracks the pointer.
 	local function bindDrag(button, onMove)
-		local stopMove
-		maid:GiveTask(function() if stopMove then stopMove() end end)
+		local stopMove, unlockScroll
+		maid:GiveTask(function()
+			if stopMove then stopMove(); stopMove = nil end
+			if unlockScroll then unlockScroll(); unlockScroll = nil end
+		end)
 		maid:GiveTask(button.InputBegan:Connect(function(input)
 			if Input.isPrimary(input) then
 				onMove(InputPos(input))
 				if stopMove then stopMove() end
-			stopMove = Input.On("Changed", function(inp) if matchesGesture(inp, input) then onMove(InputPos(inp)) end end)
+				if unlockScroll then unlockScroll() end
+				if input.UserInputType == Enum.UserInputType.Touch then
+					unlockScroll = lockParentScroll(swatch)
+				end
+				stopMove = Input.On("Changed", function(inp) if matchesGesture(inp, input) then onMove(InputPos(inp)) end end)
 				local conn
 				conn = input.Changed:Connect(function()
 					if input.UserInputState == Enum.UserInputState.End then
 						if stopMove then stopMove(); stopMove = nil end
+						if unlockScroll then unlockScroll(); unlockScroll = nil end
 						conn:Disconnect()
 					end
 				end)
@@ -3161,8 +3328,14 @@ function Components.Keybind(data)
 			win.Visible = true; win.Parent = Holder
 			Anchors[win] = function()
 				local ap, as = btn.AbsolutePosition, btn.AbsoluteSize
-				win.Position = UDim2.fromOffset(ap.X, ap.Y + as.Y + 6)
+				local vp = Holder.AbsoluteSize
+				local w, h = win.AbsoluteSize.X, win.AbsoluteSize.Y
+				local px = math.clamp(ap.X, 8, math.max(8, vp.X - w - 8))
+				local below = ap.Y + as.Y + 6
+				local py = (below + h <= vp.Y - 8) and below or math.clamp(ap.Y - h - 6, 8, math.max(8, vp.Y - h - 8))
+				win.Position = UDim2.fromOffset(px, py)
 			end
+			Anchors[win]()
 		else
 			OpenPopups[self] = nil; Anchors[win] = nil
 		end
@@ -3332,7 +3505,7 @@ function FeatureSearch.attach(window, body, launcher, maid, ui)
     local function touchTarget(gui)
         if not ui.trackTouchTarget then return end
         local before = ui.DeviceRefreshers and #ui.DeviceRefreshers or 0
-        ui.trackTouchTarget(gui, 44)
+        ui.trackTouchTarget(gui, 32)
         if ui.DeviceRefreshers then
             for index = before + 1, #ui.DeviceRefreshers do ownedRefreshers[ui.DeviceRefreshers[index]] = true end
         end
@@ -3403,20 +3576,19 @@ function FeatureSearch.attach(window, body, launcher, maid, ui)
         if destroyed then return end
         restore()
         local mobile = ui.Device and ui.Device.Mode == "Mobile"
-        local scale = math.max(0.01, tonumber(ui.Config.Scale) or 1)
-        local touch = mobile and 44 / scale or 0
-        local titleHeight, inputHeight = math.max(40, touch), math.max(44, touch)
-        local closeWidth, clearWidth = math.max(44, touch), math.max(44, touch)
-        rowHeight = math.max(48, touch)
-        title.Size = UDim2.new(1, -closeWidth - 28, 0, titleHeight - 12)
+        local titleHeight = mobile and 34 or 36
+        local inputHeight = mobile and 34 or 38
+        local closeWidth, clearWidth = mobile and 34 or 40, mobile and 34 or 40
+        rowHeight = mobile and 42 or 46
+        title.Size = UDim2.new(1, -closeWidth - 24, 0, titleHeight - 8)
         close.Position, close.Size = UDim2.new(1, -closeWidth - 4, 0, 0), UDim2.fromOffset(closeWidth, titleHeight)
-        inputFrame.Position, inputFrame.Size = UDim2.fromOffset(12, titleHeight + 4), UDim2.new(1, -24, 0, inputHeight)
-        input.Size = UDim2.new(1, -clearWidth - 14, 1, 0)
+        inputFrame.Position, inputFrame.Size = UDim2.fromOffset(10, titleHeight + 4), UDim2.new(1, -20, 0, inputHeight)
+        input.Size = UDim2.new(1, -clearWidth - 12, 1, 0)
         clear.Position, clear.Size = UDim2.new(1, -clearWidth, 0, 0), UDim2.fromOffset(clearWidth, inputHeight)
-        local countY = titleHeight + inputHeight + 8
-        count.Position = UDim2.fromOffset(12, countY)
-        local top = countY + 24
-        list.Position, list.Size = UDim2.fromOffset(12, top), UDim2.new(1, -24, 1, -top - 12)
+        local countY = titleHeight + inputHeight + 6
+        count.Position = UDim2.fromOffset(10, countY)
+        local top = countY + 22
+        list.Position, list.Size = UDim2.fromOffset(10, top), UDim2.new(1, -20, 1, -top - 10)
         for _, row in ipairs(rows) do layoutRow(row) end
     end
     refreshGeometry()
@@ -3672,6 +3844,7 @@ function Library:SetDeviceMode(preference)
 	Device.Preference = preference
 	Device.Mode = preference == "Auto" and Device.Detected or preference
 	saveDevicePreference(preference)
+	refreshScales()
 	for i = #DeviceRefreshers, 1, -1 do
 		if not pcall(DeviceRefreshers[i]) then table.remove(DeviceRefreshers, i) end
 	end
@@ -3704,7 +3877,7 @@ function Library:Window(data: WindowConfig?)
 	local layoutMode = (data.Layout == "Top" or data.Layout == "top") and "Top" or "Side"
 	window.Layout = layoutMode
 	window.PreferredLayout = layoutMode
-	local TITLEBAR_H = Device.Mode == "Mobile" and 44 / Config.Scale or 30
+	local TITLEBAR_H = Device.Mode == "Mobile" and 36 or 30
 	local logo = if data.Logo == false then nil
 		elseif data.Logo == nil or data.Logo == "" or data.Logo == true then "105962959188216"
 		else tostring(data.Logo)
@@ -3784,17 +3957,22 @@ function Library:Window(data: WindowConfig?)
 
 	local function controlButton(order)
 		local b = Create("TextButton", { Parent = controls, Text = "", AutoButtonColor = false,
-			Size = UDim2.fromOffset(20, 20), LayoutOrder = order, BackgroundTransparency = 1,
+			Size = UDim2.fromOffset(22, 22), LayoutOrder = order, BackgroundTransparency = 1,
 			BackgroundColor3 = Color3.fromRGB(37, 42, 45), ThemeTag = { BackgroundColor3 = "Hovered Element" } })
-		Corner(b, 3)
+		Create("UICorner", { Parent = b, CornerRadius = UDim.new(0, 4) })
 		local function refresh()
-			local dimension = Device.Mode == "Mobile" and 40 / Config.Scale or 20
+			local mobile = Device.Mode == "Mobile"
+			local dimension = mobile and 28 or 22
 			b.Size = UDim2.fromOffset(dimension, dimension)
+			b.BackgroundTransparency = mobile and 0.72 or 1
 		end
 		refresh()
 		table.insert(DeviceRefreshers, refresh)
-		maid:GiveTask(b.MouseEnter:Connect(function() Tween.To(b, { BackgroundTransparency = 0.4 }) end))
-		maid:GiveTask(b.MouseLeave:Connect(function() Tween.To(b, { BackgroundTransparency = 1 }) end))
+		b.Destroying:Once(function() removeRefresher(DeviceRefreshers, refresh) end)
+		maid:GiveTask(b.MouseEnter:Connect(function() Tween.To(b, { BackgroundTransparency = 0.35 }) end))
+		maid:GiveTask(b.MouseLeave:Connect(function()
+			Tween.To(b, { BackgroundTransparency = Device.Mode == "Mobile" and 0.72 or 1 })
+		end))
 		return b
 	end
 
@@ -3817,14 +3995,15 @@ function Library:Window(data: WindowConfig?)
 	Create("UIPadding", { Parent = sideHolder, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
 	Create("UIListLayout", { Parent = sideHolder, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder })
 
-	local topContainer = Create("Frame", { Parent = body, Position = UDim2.fromOffset(12, 6),
-		Size = UDim2.new(1, -24, 0, 30), BorderColor3 = Color3.fromRGB(42, 49, 45), BorderSizePixel = 2,
+	local topContainer = Create("Frame", { Parent = body, Position = UDim2.fromOffset(10, 6),
+		Size = UDim2.new(1, -20, 0, 32), BorderColor3 = Color3.fromRGB(42, 49, 45), BorderSizePixel = 2,
 		BackgroundColor3 = Color3.fromRGB(20, 24, 21), ThemeTag = { BackgroundColor3 = "Inline", BorderColor3 = "Outline" } })
 	Stroke(topContainer, "Border"); Corner(topContainer)
 	local topHolder = Create("ScrollingFrame", { Parent = topContainer, BackgroundTransparency = 1,
 		BorderSizePixel = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X,
-		ScrollBarThickness = 2, ScrollingDirection = Enum.ScrollingDirection.X, Size = UDim2.fromScale(1, 1) })
-	Create("UIPadding", { Parent = topHolder, PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5),
+		ScrollBarThickness = 2, ScrollingDirection = Enum.ScrollingDirection.X,
+		ElasticBehavior = Enum.ElasticBehavior.WhenScrollable, Size = UDim2.fromScale(1, 1) })
+	Create("UIPadding", { Parent = topHolder, PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6),
 		PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) })
 	Create("UIListLayout", { Parent = topHolder, FillDirection = Enum.FillDirection.Horizontal,
 		VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
@@ -3834,13 +4013,15 @@ function Library:Window(data: WindowConfig?)
 		local isSide = (mode == "Side")
 		sideContainer.Visible = isSide
 		topContainer.Visible = not isSide
+		local padX = Device.Mode == "Mobile" and 8 or 12
 		if isSide then
 			content.Position = UDim2.fromOffset(202, 6); content.Size = UDim2.new(1, -214, 1, -18)
 		else
-			local navHeight = Device.Mode == "Mobile" and 44 / Config.Scale + 8 or 30
-			topContainer.Size = UDim2.new(1, -24, 0, navHeight)
-			content.Position = UDim2.fromOffset(12, navHeight + 12)
-			content.Size = UDim2.new(1, -24, 1, -(navHeight + 24))
+			local navHeight = Device.Mode == "Mobile" and 34 or 30
+			topContainer.Position = UDim2.fromOffset(padX, 6)
+			topContainer.Size = UDim2.new(1, -(padX * 2), 0, navHeight)
+			content.Position = UDim2.fromOffset(padX, navHeight + 12)
+			content.Size = UDim2.new(1, -(padX * 2), 1, -(navHeight + 20))
 		end
 	end
 	function window:SetLayout(mode)
@@ -3851,7 +4032,7 @@ function Library:Window(data: WindowConfig?)
 
 	CursorBg.Visible = Config.CustomCursor and Device.Mode == "PC"
 
-	-- window controls: minimize (collapse to title bar) + maximize (toggle large)
+	-- window controls: search + minimize (collapse to title bar) + maximize + mobile hide
 	local minBtn = controlButton(1)
 	Create("Frame", { Parent = minBtn, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
 		Size = UDim2.fromOffset(10, 2), BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(235, 235, 235),
@@ -3860,6 +4041,11 @@ function Library:Window(data: WindowConfig?)
 	local maxSquare = Create("Frame", { Parent = maxBtn, AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1, BorderSizePixel = 0 })
 	Create("UIStroke", { Parent = maxSquare, Thickness = 1.5, ThemeTag = { Color = "Text" } })
+	local closeBtn = controlButton(3)
+	closeBtn.Visible = Device.Mode == "Mobile"
+	MakeText(closeBtn, "×", { Size = UDim2.fromScale(1, 1), TextSize = 18,
+		TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center })
+	maid:GiveTask(closeBtn.MouseButton1Click:Connect(function() window:SetOpen(false) end))
 	local searchBtn
 	if featureSearchEnabled then
 		searchBtn = controlButton(0)
@@ -3880,6 +4066,7 @@ function Library:Window(data: WindowConfig?)
 	local maxSavedSize, maxSavedPos = size, root.Position
 	local fitting = false
 	local preferredSize = size
+	local userResizedMobile = false
 	local lastFittedSize
 	function window:FitToViewport()
 		if fitting or not root.Parent then return end
@@ -3887,32 +4074,61 @@ function Library:Window(data: WindowConfig?)
 		if viewport.X <= 24 or viewport.Y <= 24 then return end
 		if lastFittedSize and root.Size ~= lastFittedSize and not minimized and not maximized then
 			preferredSize = root.Size
+			if Device.Mode == "Mobile" then userResizedMobile = true end
 		end
 		fitting = true
-		TITLEBAR_H = Device.Mode == "Mobile" and 44 / Config.Scale or 30
+		refreshScales()
+		local effScale = getEffectiveScale()
+		local isMobile = Device.Mode == "Mobile"
+		closeBtn.Visible = isMobile
+		TITLEBAR_H = isMobile and 36 or 30
 		titlebar.Size = UDim2.new(1, 0, 0, TITLEBAR_H)
 		body.Position = UDim2.fromOffset(0, TITLEBAR_H)
 		body.Size = UDim2.new(1, 0, 1, -TITLEBAR_H)
-		local controlCount = featureSearchEnabled and 3 or 2
-		local controlWidth = Device.Mode == "Mobile" and (controlCount * 40) / Config.Scale or controlCount * 20
-		titleText.Size = UDim2.new(1, -(hasLogo and 38 or 12) - controlWidth - 20, 0, 16)
-		local wanted = maximized and UDim2.fromScale(1, 1) or preferredSize
-		local rawSize = Vector2.new(wanted.X.Scale * viewport.X + wanted.X.Offset,
-			minimized and TITLEBAR_H or wanted.Y.Scale * viewport.Y + wanted.Y.Offset)
-		if Device.Mode == "Mobile" then
-			rawSize = Vector2.new(math.max(rawSize.X, 280 / Config.Scale),
-				minimized and rawSize.Y or math.max(rawSize.Y, 320 / Config.Scale))
+		local controlCount = (featureSearchEnabled and 3 or 2) + (isMobile and 1 or 0)
+		local btnDim = isMobile and 28 or 22
+		local controlWidth = controlCount * btnDim + math.max(0, controlCount - 1) * 4
+		titleText.Size = UDim2.new(1, -(hasLogo and 38 or 12) - controlWidth - 18, 0, 18)
+
+		local rawSize
+		if minimized then
+			local wantedW = maximized and (viewport.X / effScale) or (isMobile and not userResizedMobile and math.min(580, (viewport.X * 0.88) / effScale) or (preferredSize.X.Scale * viewport.X + preferredSize.X.Offset))
+			rawSize = Vector2.new(wantedW, TITLEBAR_H)
+		elseif maximized then
+			rawSize = Vector2.new(viewport.X / effScale, viewport.Y / effScale)
+		elseif isMobile and not userResizedMobile then
+			local isLandscape = viewport.X >= viewport.Y
+			local targetW = isLandscape
+				and math.min(600, (viewport.X * 0.88) / effScale)
+				or math.min(440, (viewport.X * 0.92) / effScale)
+			local targetH = isLandscape
+				and math.min(440, (viewport.Y * 0.86) / effScale)
+				or math.min(540, (viewport.Y * 0.76) / effScale)
+			rawSize = Vector2.new(math.max(targetW, 280), math.max(targetH, 240))
+		else
+			rawSize = Vector2.new(
+				preferredSize.X.Scale * viewport.X + preferredSize.X.Offset,
+				preferredSize.Y.Scale * viewport.Y + preferredSize.Y.Offset
+			)
 		end
+
 		local center = Vector2.new(root.Position.X.Scale * viewport.X + root.Position.X.Offset,
 			root.Position.Y.Scale * viewport.Y + root.Position.Y.Offset)
-		local fittedSize, fittedCenter = computeWindowGeometry(viewport, rawSize, center, Config.Scale)
+		local pad = isMobile and 8 or 12
+		local fittedSize, fittedCenter = computeWindowGeometry(viewport, rawSize, center, effScale, pad)
 		lastFittedSize = UDim2.fromOffset(fittedSize.X, fittedSize.Y)
 		root.Size = lastFittedSize
 		root.Position = UDim2.fromOffset(fittedCenter.X, fittedCenter.Y)
-		window._compact = Device.Mode == "Mobile" or fittedSize.X < 620
-		applyLayout(window._compact and "Top" or window.PreferredLayout)
+
+		-- Use top tab bar on Mobile or narrow windows; collapse to 1 column only when narrow (< 520 logical px)
+		local useTopNav = isMobile or fittedSize.X < 620
+		window._compact = fittedSize.X < 520
+		applyLayout(useTopNav and "Top" or window.PreferredLayout)
 		for _, tab in window.Tabs do
 			reflowSections(tab.Sections.ColumnsData, tab._sectionFrames, window._compact)
+			for _, col in tab.Sections.ColumnsData do
+				col.ScrollBarThickness = isMobile and 3 or 0
+			end
 		end
 		fitting = false
 	end
@@ -3986,37 +4202,39 @@ function Library:Window(data: WindowConfig?)
 		end
 	end))
 
-	-- Mobile: a floating, draggable open/close button (no keyboard for the keybind)
+	-- Mobile: a sleek floating, draggable open/close button (no keyboard for the keybind)
 	if Config.MobileToggle then
+		local MB_SIZE = 46
 		local mb = Create("TextButton", { Parent = Holder, Name = "MobileLaunchButton", Text = "", AutoButtonColor = false,
-			Visible = Device.Mode == "Mobile",
-			AnchorPoint = Vector2.new(0, 0), Position = UDim2.fromOffset(14, 90), Size = UDim2.fromOffset(104, 72),
-			BorderSizePixel = 0, BackgroundTransparency = 1, ZIndex = 800 })
+			Visible = Device.Mode == "Mobile", Solid = true,
+			AnchorPoint = Vector2.new(0, 0), Position = UDim2.fromOffset(14, 80), Size = UDim2.fromOffset(MB_SIZE, MB_SIZE),
+			BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(16, 16, 16), BackgroundTransparency = 0.12, ZIndex = 800,
+			ThemeTag = { BackgroundColor3 = "Background" } })
+		Create("UICorner", { Parent = mb, CornerRadius = UDim.new(0, 12) })
+		Stroke(mb, "Accent", 0.35)
 		maid:GiveTask(mb)
 		window._mobileToggle = mb
 		local function fitMobileButton()
 			mb.Visible = Device.Mode == "Mobile"
 			local viewport = Holder.AbsoluteSize
-			mb.Position = UDim2.fromOffset(math.clamp(mb.Position.X.Offset, 0, math.max(0, viewport.X - 104)),
-				math.clamp(mb.Position.Y.Offset, 0, math.max(0, viewport.Y - 72)))
+			mb.Position = UDim2.fromOffset(math.clamp(mb.Position.X.Offset, 8, math.max(8, viewport.X - MB_SIZE - 8)),
+				math.clamp(mb.Position.Y.Offset, 8, math.max(8, viewport.Y - MB_SIZE - 8)))
 		end
 		table.insert(DeviceRefreshers, fitMobileButton)
+		mb.Destroying:Once(function() removeRefresher(DeviceRefreshers, fitMobileButton) end)
 		maid:GiveTask(Holder:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitMobileButton))
-		local fallback = {}
 		if hasLogo then
 			Create("ImageLabel", { Parent = mb, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
-				Position = UDim2.fromOffset(52, 25), Size = UDim2.fromOffset(46, 46), ScaleType = Enum.ScaleType.Fit,
+				Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(26, 26), ScaleType = Enum.ScaleType.Fit,
 				Image = AssetUrl(logo), ImageColor3 = Color3.fromRGB(202, 243, 255), ZIndex = 801,
 				ThemeTag = { ImageColor3 = "Accent" } })
 		else
 			for i = 0, 2 do -- hamburger glyph
-				fallback[#fallback + 1] = Create("Frame", { Parent = mb, AnchorPoint = Vector2.new(0.5, 0.5),
-					Position = UDim2.fromOffset(52, 25 + (i - 1) * 7), Size = UDim2.fromOffset(22, 3), BorderSizePixel = 0,
+				Create("Frame", { Parent = mb, AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.new(0.5, 0, 0.5, (i - 1) * 6), Size = UDim2.fromOffset(20, 2), BorderSizePixel = 0,
 					ZIndex = 801, BackgroundColor3 = Color3.fromRGB(202, 243, 255), ThemeTag = { BackgroundColor3 = "Accent" } })
 			end
 		end
-		MakeText(mb, "Mobile Launch", { Name = "MobileLaunchLabel", Position = UDim2.fromOffset(0, 52),
-			Size = UDim2.new(1, 0, 0, 18), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 801 })
 		-- tap toggles; drag relocates (so it never blocks gameplay)
 		local dragStart, startPos, moved = nil, nil, false
 		local stopMove
@@ -4049,12 +4267,12 @@ function Library:Window(data: WindowConfig?)
 	-- tab button builders (one per layout; a tab makes both so layout can switch live)
 	local function makeSideTabBtn(name)
 		local btn = Create("TextButton", { Parent = sideHolder, Text = "", AutoButtonColor = false,
-			Size = UDim2.new(1, 0, 0, 25), BorderColor3 = Color3.fromRGB(12, 12, 12), BorderSizePixel = 2,
+			Size = UDim2.new(1, 0, 0, 26), BorderColor3 = Color3.fromRGB(12, 12, 12), BorderSizePixel = 2,
 			BackgroundTransparency = 0.6, BackgroundColor3 = Color3.fromRGB(25, 30, 26),
 			ThemeTag = { BackgroundColor3 = "Page Background", BorderColor3 = "Border" } })
 		Stroke(btn, "Outline", 0.6)
 		Corner(btn)
-		trackTouchTarget(btn, 44)
+		trackTouchTarget(btn, 32)
 		local liner = Create("Frame", { Parent = btn, Size = UDim2.new(0, 1, 1, 0), BorderSizePixel = 0,
 			BackgroundTransparency = 1, BackgroundColor3 = Color3.fromRGB(202, 243, 255), ThemeTag = { BackgroundColor3 = "Accent" } })
 		local label = MakeText(btn, name, { AnchorPoint = Vector2.new(0, 0.5),
@@ -4068,16 +4286,19 @@ function Library:Window(data: WindowConfig?)
 			BorderColor3 = Color3.fromRGB(12, 12, 12), BorderSizePixel = 0,
 			BackgroundTransparency = 1, BackgroundColor3 = Color3.fromRGB(30, 36, 31),
 			ThemeTag = { BackgroundColor3 = "Element", BorderColor3 = "Border" } })
-		Corner(btn, 4)
-		Create("UIPadding", { Parent = btn, PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14) })
-		-- bold, rounded accent underline (more prominent active tab)
-		local liner = Create("Frame", { Parent = btn, AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, 1),
-			Size = UDim2.new(1, -8, 0, 3), BorderSizePixel = 0, BackgroundTransparency = 1,
+		Create("UICorner", { Parent = btn, CornerRadius = UDim.new(0, 4) })
+		Create("UIPadding", { Parent = btn, PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) })
+		-- Left-anchored inside UIPadding so AutomaticSize.X measures padding + text cleanly (prevents tab overlap)
+		local label = MakeText(btn, name, { AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(0, 0, 1, 0),
+			FontFace = Font.fromEnum(Enum.Font.GothamMedium), TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
+			AutomaticSize = Enum.AutomaticSize.X })
+		-- sleek rounded accent underline anchored cleanly at bottom
+		local liner = Create("Frame", { Parent = btn, AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, 0),
+			Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0, BackgroundTransparency = 1,
 			BackgroundColor3 = Color3.fromRGB(202, 243, 255), ThemeTag = { BackgroundColor3 = "Accent" } })
 		Create("UICorner", { Parent = liner, CornerRadius = UDim.new(1, 0) })
-		local label = MakeText(btn, name, { AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0, 0, 0, 15), FontFace = Font.fromEnum(Enum.Font.GothamMedium),
-			TextXAlignment = Enum.TextXAlignment.Center, AutomaticSize = Enum.AutomaticSize.X })
 		return { btn = btn, liner = liner, label = label, side = false }
 	end
 
@@ -4119,20 +4340,22 @@ function Library:Window(data: WindowConfig?)
 			HorizontalFlex = Enum.UIFlexAlignment.Fill, Padding = UDim.new(0, 12), SortOrder = Enum.SortOrder.LayoutOrder })
 		for i = 1, tab.Columns do
 			local col = Create("ScrollingFrame", { Parent = page, BackgroundTransparency = 1,
-				Size = UDim2.fromScale(1, 1), ScrollBarThickness = 0, BorderSizePixel = 0,
-				CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y })
-			Create("UIListLayout", { Parent = col, Padding = UDim.new(0, 12), SortOrder = Enum.SortOrder.LayoutOrder })
-			Create("UIPadding", { Parent = col, PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2),
-				PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 2) })
+				Size = UDim2.fromScale(1, 1), ScrollBarThickness = Device.Mode == "Mobile" and 3 or 0,
+				ScrollBarImageColor3 = Theme.Values.Accent, BorderSizePixel = 0,
+				ElasticBehavior = Enum.ElasticBehavior.WhenScrollable,
+				CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+				ThemeTag = { ScrollBarImageColor3 = "Accent" } })
+			Create("UIListLayout", { Parent = col, Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder })
+			Create("UIPadding", { Parent = col, PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 6),
+				PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 6) })
 			tab.Sections.ColumnsData[i] = col
 		end
 
 		function tab:Turn(on)
 			if self.Destroyed then return end
 			tab.Active = on
-			-- respect global UI transparency: active base 0, inactive base 0.6
-			local btnTarget = SurfaceAlpha(on and 0 or 0.6)
 			for _, bd in buttons do
+				local btnTarget = bd.side and SurfaceAlpha(on and 0 or 0.6) or (on and SurfaceAlpha(0.35) or 1)
 				Tween.To(bd.btn, { BackgroundTransparency = btnTarget })
 				Tween.SetShown(bd.btn, "BackgroundTransparency", btnTarget)
 				Tween.To(bd.liner, { BackgroundTransparency = on and 0 or 1 })
@@ -4144,7 +4367,7 @@ function Library:Window(data: WindowConfig?)
 					Tween.To(bd.btn, { BackgroundColor3 = Theme.Values[bg] })
 					Tween.To(bd.label, { Position = UDim2.new(0, on and 13 or 8, 0.5, 0) })
 				else
-					-- top tab: vibrant accent label when active
+					-- top tab: vibrant accent label + subtle highlight pill when active
 					Theme.Retag(bd.label, { TextColor3 = on and "Accent" or "Text" })
 					Tween.To(bd.label, { TextColor3 = on and Theme.Values.Accent or Theme.Values.Text })
 				end
@@ -4169,8 +4392,11 @@ function Library:Window(data: WindowConfig?)
 
 		-- re-apply state-dependent transparency when the global UI transparency changes
 		local function refreshTransparency()
-			local t = SurfaceAlpha(tab.Active and 0 or 0.6)
-			for _, bd in buttons do bd.btn.BackgroundTransparency = t; Tween.SetShown(bd.btn, "BackgroundTransparency", t) end
+			for _, bd in buttons do
+				local t = bd.side and SurfaceAlpha(tab.Active and 0 or 0.6) or (tab.Active and SurfaceAlpha(0.35) or 1)
+				bd.btn.BackgroundTransparency = t
+				Tween.SetShown(bd.btn, "BackgroundTransparency", t)
+			end
 		end
 		table.insert(TransparencyRefreshers, refreshTransparency)
 		maid:GiveTask(function() removeRefresher(TransparencyRefreshers, refreshTransparency) end)
@@ -5047,7 +5273,8 @@ function Library:Notification(title, description: string?, duration: number?, ki
 		end)
 	end
 
-	local frame = Create("Frame", { Parent = NotifHolder, Size = UDim2.fromOffset(NOTIF_WIDTH, 0),
+	local notifW = math.min(NOTIF_WIDTH, math.max(190, Holder.AbsoluteSize.X - 28))
+	local frame = Create("Frame", { Parent = NotifHolder, Size = UDim2.fromOffset(notifW, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, BorderSizePixel = 2, BackgroundTransparency = 1,
 		BorderColor3 = Color3.fromRGB(12, 12, 12), BackgroundColor3 = Color3.fromRGB(14, 17, 15),
 		ClipsDescendants = true, ThemeTag = { BackgroundColor3 = "Background", BorderColor3 = "Border" } })
@@ -5102,7 +5329,7 @@ function Library:Notification(title, description: string?, duration: number?, ki
 		-- freeze height so the collapse tween isn't fought by AutomaticSize.Y
 		local h = frame.AbsoluteSize.Y
 		frame.AutomaticSize = Enum.AutomaticSize.None
-		frame.Size = UDim2.fromOffset(NOTIF_WIDTH, h)
+		frame.Size = UDim2.fromOffset(notifW, h)
 		Tween.To(frame, { BackgroundTransparency = 1 })
 		Tween.To(s, { Transparency = 1 })
 		Tween.To(stripe, { BackgroundTransparency = 1 })
@@ -5110,7 +5337,7 @@ function Library:Notification(title, description: string?, duration: number?, ki
 		Tween.To(titleLabel, { TextTransparency = 1 })
 		if descLabel then Tween.To(descLabel, { TextTransparency = 1 }) end
 		Tween.To(progress, { BackgroundTransparency = 1 })
-		Tween.To(frame, { Size = UDim2.fromOffset(NOTIF_WIDTH, 0) })
+		Tween.To(frame, { Size = UDim2.fromOffset(notifW, 0) })
 		task.delay(0.35, function() keepCapability(); frame:Destroy() end)
 	end
 
@@ -5270,6 +5497,15 @@ local function buildModal(width: number, opts)
 	Create("Frame", { Parent = panel, Size = UDim2.new(1, 0, 0, 2), ZIndex = 3, BorderSizePixel = 0,
 		BackgroundColor3 = Color3.fromRGB(202, 243, 255), ThemeTag = { BackgroundColor3 = "Accent" } })
 	trackScale(panel)
+	local function fitModal()
+		local vp = ModalHolder.AbsoluteSize
+		if vp.X <= 24 then return end
+		local eff = getEffectiveScale()
+		local w = math.min(width, math.max(220, (vp.X - 24) / eff))
+		panel.Size = UDim2.fromOffset(w, 0)
+	end
+	fitModal()
+	modalMaid:GiveTask(ModalHolder:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitModal))
 
 	-- inner content holder (has the stacked layout; callers parent their content here
 	-- so a close button / drag can live on the outer panel without the list moving it)
