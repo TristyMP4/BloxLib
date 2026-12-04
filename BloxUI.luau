@@ -5583,10 +5583,13 @@ function Library:Loader(opts)
 end
 
 --- A modal message box. opts: { Title, Text, Highlight, Closable, Draggable, OnClose,
+--- Input = bool | { Placeholder=, Default=, Numeric=bool, Required=bool, SubmitText=, MaxLength=number, OnSubmit=function(text) },
+--- OnSubmit = function(text),
 --- Buttons = { {Text=, Callback=, Primary=bool, Highlight=bool}, ... } }.
 --- Highlight defaults to true (existing behaviour: Primary / Confirm / OK use Accent fill).
 --- Set Highlight = false for no highlighted button, or pass a button index/text to highlight one.
 --- Convenience: opts.Confirm / opts.Cancel callbacks create Yes/No buttons.
+--- When opts.Input is truthy and opts.Buttons is omitted, renders a TextBox with a single Submit button (0 preselected options).
 function Library:MessageBox(opts)
 	opts = opts or {}
 	local _, panel, close = buildModal(opts.Width or 340, {
@@ -5603,12 +5606,68 @@ function Library:MessageBox(opts)
 			TextColor3 = Color3.fromRGB(210, 210, 210), ThemeTag = { TextColor3 = "Text" } })
 	end
 
+	local inputBox = nil
+	local inputCfg = nil
+	local submitInput = nil
+	if opts.Input then
+		inputCfg = type(opts.Input) == "table" and opts.Input or {}
+		local box = ElementSkin(panel, 32)
+		box.LayoutOrder = 2
+		box.AutoButtonColor = false
+		inputBox = Create("TextBox", {
+			Parent = box,
+			FontFace = GetFont(),
+			TextSize = 14,
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			Text = inputCfg.Default or opts.Default or "",
+			ClearTextOnFocus = false,
+			TextColor3 = Color3.fromRGB(235, 235, 235),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			PlaceholderText = inputCfg.Placeholder or opts.Placeholder or "Type your response...",
+			PlaceholderColor3 = Color3.fromRGB(150, 153, 150),
+			BorderSizePixel = 0,
+			ThemeTag = { TextColor3 = "Text", PlaceholderColor3 = "Placeholder Text" },
+		})
+		Create("UIPadding", { Parent = inputBox, PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) })
+		local maxLen = type(inputCfg.MaxLength) == "number" and inputCfg.MaxLength or opts.MaxLength
+		if type(maxLen) == "number" and maxLen > 0 then
+			inputBox:GetPropertyChangedSignal("Text"):Connect(function()
+				if #inputBox.Text > maxLen then
+					inputBox.Text = inputBox.Text:sub(1, maxLen)
+				end
+			end)
+		end
+
+		local onSubmit = inputCfg.OnSubmit or opts.OnSubmit
+		submitInput = function(cb)
+			local raw = inputBox.Text
+			local trimmed = raw:match("^%s*(.-)%s*$") or ""
+			if inputCfg.Required and trimmed == "" then return end
+			if inputCfg.Numeric and not tonumber(trimmed) then return end
+			close()
+			local targetCb = cb or onSubmit
+			if targetCb then Library:SafeCall(targetCb, raw) end
+		end
+		inputBox.FocusLost:Connect(function(enter)
+			if enter then submitInput() end
+		end)
+	end
+
 	local buttons = opts.Buttons
 	if not buttons then
 		buttons = {}
-		if opts.Confirm then table.insert(buttons, { Text = opts.ConfirmText or "Confirm", Callback = opts.Confirm, Primary = true }) end
-		if opts.Cancel then table.insert(buttons, { Text = opts.CancelText or "Cancel", Callback = opts.Cancel }) end
-		if #buttons == 0 then buttons = { { Text = "OK", Primary = true } } end
+		if opts.Input then
+			table.insert(buttons, {
+				Text = (inputCfg and inputCfg.SubmitText) or opts.SubmitText or "Send",
+				Callback = (inputCfg and inputCfg.OnSubmit) or opts.OnSubmit,
+				Primary = true,
+			})
+		else
+			if opts.Confirm then table.insert(buttons, { Text = opts.ConfirmText or "Confirm", Callback = opts.Confirm, Primary = true }) end
+			if opts.Cancel then table.insert(buttons, { Text = opts.CancelText or "Cancel", Callback = opts.Cancel }) end
+			if #buttons == 0 then buttons = { { Text = "OK", Primary = true } } end
+		end
 	end
 
 	local allowHighlight = opts.Highlight ~= false
@@ -5621,7 +5680,7 @@ function Library:MessageBox(opts)
 	local row = Create("Frame", { Parent = panel, BackgroundTransparency = 1,
 		Size = stackVertically and UDim2.new(1, 0, 0, 0) or UDim2.new(1, 0, 0, 24),
 		AutomaticSize = stackVertically and Enum.AutomaticSize.Y or Enum.AutomaticSize.None,
-		LayoutOrder = 2 })
+		LayoutOrder = inputBox and 3 or 2 })
 	Create("UIListLayout", { Parent = row,
 		FillDirection = stackVertically and Enum.FillDirection.Vertical or Enum.FillDirection.Horizontal,
 		HorizontalFlex = stackVertically and Enum.UIFlexAlignment.None or Enum.UIFlexAlignment.Fill,
@@ -5647,11 +5706,15 @@ function Library:MessageBox(opts)
 			TextColor3 = isHighlighted and Color3.fromRGB(14, 17, 15) or Color3.fromRGB(235, 235, 235),
 			ThemeTag = isHighlighted and { TextColor3 = "Background" } or { TextColor3 = "Text" } })
 		btn.MouseButton1Click:Connect(function()
-			close()
-			if b.Callback then Library:SafeCall(b.Callback) end
+			if inputBox and submitInput then
+				submitInput(b.Callback)
+			else
+				close()
+				if b.Callback then Library:SafeCall(b.Callback) end
+			end
 		end)
 	end
-	return { Close = close }
+	return { Close = close, Input = inputBox }
 end
 
 --- A text-input dialog. opts: { Title, Text, Placeholder, Default, Numeric,
