@@ -7028,6 +7028,83 @@ function Library:ExecutorCheck(input: any, opts: ExecutorCheckConfig?): (boolean
 	return false, missingFlat, missingByFeature
 end
 
+export type WarnXenoSolaraConfig = {
+	Title: string?,
+	Content: string?,
+	Text: string?,
+	UnloadText: string?,
+	OnUnload: (() -> ())?,
+	Callback: (() -> ())?,
+	Silent: boolean?,
+}
+
+local function DetectExecutorName(): string?
+	local genv = getgenv and getgenv()
+	local idFn = (genv and genv.identifyexecutor) or identifyexecutor
+	if type(idFn) == "function" then
+		local ok, name = pcall(idFn)
+		if ok and type(name) == "string" and #name > 0 then
+			return name
+		end
+	end
+	local nameFn = (genv and genv.getexecutorname) or getexecutorname
+	if type(nameFn) == "function" then
+		local ok, name = pcall(nameFn)
+		if ok and type(name) == "string" and #name > 0 then
+			return name
+		end
+	end
+	return nil
+end
+
+function Library:WarnXenoSolara(opts: (WarnXenoSolaraConfig | (() -> ()))?): (boolean, string?)
+	local cfg: WarnXenoSolaraConfig
+	if type(opts) == "function" then
+		cfg = { OnUnload = opts }
+	else
+		cfg = (type(opts) == "table" and opts or {}) :: WarnXenoSolaraConfig
+	end
+
+	local rawName = DetectExecutorName()
+	if not rawName then
+		return false, nil
+	end
+
+	local lower = string.lower(rawName)
+	local detectedName: string? = nil
+	if string.find(lower, "xeno", 1, true) then
+		detectedName = "Xeno"
+	elseif string.find(lower, "solara", 1, true) then
+		detectedName = "Solara"
+	else
+		return false, rawName
+	end
+
+	if cfg.Silent ~= true then
+		local onUnload = cfg.OnUnload or cfg.Callback
+		self:MessageBox({
+			Title = cfg.Title or "Executor Unsupported",
+			Text = cfg.Content or cfg.Text or (detectedName .. " is not supported. Please use another executor."),
+			Width = 380,
+			Closable = false,
+			Buttons = {
+				{
+					Text = cfg.UnloadText or "Unload",
+					Primary = true,
+					Callback = function()
+						if onUnload then
+							Library:SafeCall(onUnload)
+						end
+						self:Unload()
+					end,
+				},
+			},
+		})
+	end
+
+	return true, detectedName
+end
+
 --==============================================================================
 -- Finalize
 --==============================================================================
