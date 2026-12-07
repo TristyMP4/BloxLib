@@ -6038,7 +6038,7 @@ function Library:CreateSettingsPage(window, watermark, keybindList, options: Set
 	options = options or {}
 	local tab = window:Tab({ Name = options.Name or "Settings", Columns = options.Columns or 2, Order = options.Order })
 	tab.SettingsSections = {}
-	tab:SetSettingsPosition(options.SettingsPosition or "Top")
+	tab:SetSettingsPosition(options.SettingsPosition or "Bottom")
 	tab._buildingSettings = true
 	if HasConfigFileSystem then
 		local cfgSection = tab:Section({ Name = "Configs", Side = 1 })
