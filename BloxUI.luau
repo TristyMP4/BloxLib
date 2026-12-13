@@ -198,7 +198,7 @@ local Folders = {
 	Assets  = Config.Folder .. "/Assets",
 }
 local ConfigControlFlags = {
-	DeviceMode = true, __AutoLoad = true,
+	DeviceMode = true, Glass = true, __AutoLoad = true,
 	ConfigList = true, ConfigName = true, ConfigJSON = true,
 }
 
@@ -345,6 +345,44 @@ end
 local Device = loadDeviceProfile(getgenv and getgenv() or shared)
 local DeviceRefreshers = {}
 Library.Device = Device
+
+-- // Glass mode choice is persisted globally across the UI library and bypasses configs.
+-- // Once the user manually toggles it in Settings, programmatic SetGlass calls cannot overwrite it. \\ --
+local function loadGlassPreference(env)
+	local glass = type(env.__BloxUIGlass) == "table" and env.__BloxUIGlass or {}
+	if type(glass.HasUserChoice) ~= "boolean" or type(glass.Enabled) ~= "boolean" then
+		glass.HasUserChoice = false
+		glass.Enabled = nil
+		if type(readfile) == "function" then
+			pcall(function()
+				if type(isfile) == "function" and not isfile("BloxUI/GlassMode.json") then return end
+				local json = readfile("BloxUI/GlassMode.json")
+				if type(json) ~= "string" or #json > 1024 then return end
+				local saved = HttpService:JSONDecode(json)
+				if type(saved) == "table" and saved.schema_version == 1 and type(saved.enabled) == "boolean" then
+					glass.HasUserChoice = true
+					glass.Enabled = saved.enabled
+				end
+			end)
+		end
+	end
+	env.__BloxUIGlass = glass
+	return glass
+end
+
+local function saveGlassPreference(enabled: boolean)
+	if type(writefile) ~= "function" then return false end
+	return pcall(function()
+		if type(makefolder) == "function" then
+			if type(isfolder) ~= "function" or not isfolder("BloxUI") then pcall(makefolder, "BloxUI") end
+		end
+		writefile("BloxUI/GlassMode.json", HttpService:JSONEncode({ schema_version = 1, enabled = enabled and true or false }))
+	end)
+end
+
+local GlassPref = loadGlassPreference(getgenv and getgenv() or shared)
+local GlassRefreshers = {}
+Library.GlassPreference = GlassPref
 
 function Library:GetDeviceMode()
 	return Device.Mode
@@ -969,7 +1007,18 @@ local GlassBlur = Create("BlurEffect", { Parent = Lighting, Name = "\0", Enabled
 LibMaid:GiveTask(GlassBlur) -- destroyed on :Unload(), which removes the blur
 local menuOpen, preGlassAlpha, glassAppliedAlpha = false, 0, 0
 
+local function syncGlassControls()
+	for i = #GlassRefreshers, 1, -1 do
+		if not pcall(GlassRefreshers[i]) then
+			table.remove(GlassRefreshers, i)
+		end
+	end
+end
+
 local function refreshGlass()
+	if GlassPref.HasUserChoice then
+		Config.Glass = GlassPref.Enabled
+	end
 	local on = Config.Glass and menuOpen and Device.Mode == "PC" and Config.GlassBlur > 0
 	if on then
 		GlassBlur.Enabled = true
@@ -986,9 +1035,22 @@ end
 --- Toggle glassmorphism. Ensures a minimum surface translucency (so the blur shows
 --- through) without clobbering a higher user-set transparency; on off it restores
 --- the pre-glass value ONLY if the user didn't change transparency while glass was on.
-local function ApplyGlass(on: boolean)
+--- When `fromUser` is true, records and persists the user's explicit choice so later
+--- programmatic calls (including SetGlass) cannot overwrite it.
+local function ApplyGlass(on: boolean, fromUser: boolean?)
 	on = on and true or false
-	if on == Config.Glass then return end
+	if fromUser then
+		GlassPref.HasUserChoice = true
+		GlassPref.Enabled = on
+		saveGlassPreference(on)
+	elseif GlassPref.HasUserChoice then
+		on = GlassPref.Enabled
+	end
+	if on == Config.Glass then
+		refreshGlass()
+		syncGlassControls()
+		return
+	end
 	Config.Glass = on
 	if on then
 		preGlassAlpha = Config.Transparency
@@ -998,6 +1060,11 @@ local function ApplyGlass(on: boolean)
 		ApplyTransparency(preGlassAlpha) -- untouched since glass set it → revert
 	end
 	refreshGlass()
+	syncGlassControls()
+end
+
+if GlassPref.HasUserChoice then
+	ApplyGlass(GlassPref.Enabled, false)
 end
 
 --==============================================================================
@@ -2134,7 +2201,7 @@ function Components.Toggle(data)
 	function self:SetText(t) text.Text = tostring(t) end
 	function self:SetVisibility(b) row.Visible = b end
 
-	function self:Set(value: boolean)
+	function self:Set(value: boolean, fromUser: boolean?)
 		if isPremium then return end
 		self.Value = value and true or false
 		Library.Flags[self.Flag] = self.Value
@@ -2152,7 +2219,7 @@ function Components.Toggle(data)
 		-- keep the fade snapshot in sync so a tab switch (which fades the page)
 		-- restores the tick state instead of a blank box
 		Tween.SetShown(check, "ImageTransparency", self.Value and 0 or 1)
-		if data.Callback then Library:SafeCall(data.Callback, self.Value) end
+		if data.Callback then Library:SafeCall(data.Callback, self.Value, fromUser == true) end
 	end
 
 	maid:GiveTask(row.MouseButton1Click:Connect(function()
@@ -2203,7 +2270,7 @@ function Components.Toggle(data)
 			end
 			return
 		end
-		self:Set(not self.Value)
+		self:Set(not self.Value, true)
 	end))
 	maid:GiveTask(row.MouseEnter:Connect(function()
 		if not self.Value then
@@ -5462,8 +5529,9 @@ function Library:SetOutlines(on: boolean)
 end
 
 --- Toggle glassmorphism (translucent UI + a world blur behind it while the menu is open).
+--- Ignored once the user has explicitly toggled Glass mode in Settings.
 function Library:SetGlass(on: boolean)
-	ApplyGlass(on)
+	ApplyGlass(on, false)
 end
 
 --- Set the glass-mode blur strength (0..40).
@@ -6297,8 +6365,35 @@ function Library:CreateSettingsPage(window, watermark, keybindList, options: Set
 		Default = Config.Transparency, Suffix = "", Callback = function(v) ApplyTransparency(v) end })
 	settingsSection:Slider({ Name = "Glow intensity", Flag = "GlowIntensity", Min = 0, Max = 1, Decimals = 0.01,
 		Default = Config.GlowIntensity, Suffix = "", Callback = function(v) ApplyGlowIntensity(v) end })
-	settingsSection:Toggle({ Name = "Glass mode", Flag = "Glass", Default = Config.Glass,
-		Callback = function(v) Library:SetGlass(v) end })
+	local syncingGlassToggle = false
+	local glassToggle
+	glassToggle = settingsSection:Toggle({ Name = "Glass mode", Flag = "Glass",
+		Default = GlassPref.HasUserChoice and GlassPref.Enabled or Config.Glass,
+		Callback = function(v, fromUser)
+			if syncingGlassToggle then return end
+			if fromUser then
+				ApplyGlass(v, true)
+			elseif GlassPref.HasUserChoice and v ~= GlassPref.Enabled then
+				if glassToggle then
+					syncingGlassToggle = true
+					glassToggle:Set(GlassPref.Enabled)
+					syncingGlassToggle = false
+				end
+			else
+				ApplyGlass(v, false)
+			end
+		end })
+	local function refreshGlassToggle()
+		if not glassToggle then return end
+		local target = GlassPref.HasUserChoice and GlassPref.Enabled or Config.Glass
+		if glassToggle.Value ~= target then
+			syncingGlassToggle = true
+			glassToggle:Set(target)
+			syncingGlassToggle = false
+		end
+	end
+	table.insert(GlassRefreshers, refreshGlassToggle)
+	tab.Maid:GiveTask(function() removeRefresher(GlassRefreshers, refreshGlassToggle) end)
 	settingsSection:Slider({ Name = "Glass blur", Flag = "GlassBlur", Min = 0, Max = 40, Decimals = 1,
 		Default = Config.GlassBlur, Suffix = "", Callback = function(v) Library:SetGlassBlur(v) end })
 	settingsSection:Slider({ Name = "Notif. duration", Flag = "NotifDuration", Min = 1, Max = 15, Decimals = 0.5, Suffix = "s",
